@@ -88,17 +88,8 @@ typedef void (*TriggerReportCallbackFunc)(const uint64_t ref0, const uint64_t re
 #define ToBounds3(b) { ToVec3(b.minimum), ToVec3(b.maximum) }
 
 #define PX_RELEASE(x) if(x) { x->release(); x = nullptr; }
-#define refMap(x) map<uint64_t, x*> ref##x##s; uint64_t refCount##x;
-#define refMapNonPtr(x) map<uint64_t, x> ref##x##s; uint64_t refCount##x;
-
-#define insertMapNoUserData(x, y) const auto insertRef = refCount##x++; \
-							      ref##x##s.insert({insertRef, y});
-
-#define releaseMap(x, ref) ref##x##s[ref]->release(); \
-						   ref##x##s[ref] = nullptr; ref##x##s.erase(ref);
-
-DebugLogFunc debugLog;
-DebugLogErrorFunc debugLogError;
+static DebugLogFunc debugLog = nullptr;
+static DebugLogErrorFunc debugLogError = nullptr;
 
 #if defined(_MSC_VER)
     void AssertError(const char* exp, const char* file, int line, bool& ignoreError)
@@ -140,11 +131,6 @@ struct RaycastBufferN : public PxHitRaycastBuffer
 };
 
 
-typedef std::shared_ptr<PxHitOverlapBuffer> OverlapBuffer;
-typedef std::shared_ptr<PxHitRaycastBuffer> RaycastBuffer;
-
-typedef std::shared_ptr<physx::PxGeometry> SharedPxGeometry;
-
 class ErrorCallback final : public physx::PxErrorCallback
 {
 private:
@@ -170,97 +156,64 @@ struct FilterGroup
     };
 };
 
+// Contact reports of one scene, called from fetchResults on the thread that steps it.
+// A "trigger" here is a simulation shape with filter word0 = 1 (createRigidDynamic/createRigidStatic): its pairs are
+// never solved and report touches without contact points (filterShader); one triggerCallback per touching actor pair
+// and step. Other pairs report each contact point (up to ContactBufferSize per shape pair; the server drops reports
+// with index >= 32) through callback(index, count, ...).
 class ContactReport final : public physx::PxSimulationEventCallback
 {
 private:
+    static const physx::PxU32 ContactBufferSize = 32;
     ContactReportCallbackFunc callback;
     TriggerReportCallbackFunc triggerCallback;
+    physx::PxContactPairPoint contacts[ContactBufferSize];
 public:
     explicit ContactReport(ContactReportCallbackFunc func, TriggerReportCallbackFunc triggerFunc)
     {
         callback = func;
         triggerCallback = triggerFunc;
     }
-public:
+
+    static bool isTriggerShape(const physx::PxShape* shape) { return shape->getSimulationFilterData().word0 == 1; }
+
     void onContact(const physx::PxContactPairHeader &pairHeader,
                    const physx::PxContactPair *pairs,
                    physx::PxU32 nbPairs) override
     {
+        using namespace physx;
 
-        if(pairHeader.actors[0] != pairHeader.actors[1])
+        // A removed actor leaves a dangling pointer in the header: nothing to report about it.
+        if (pairHeader.flags & (PxContactPairHeaderFlag::eREMOVED_ACTOR_0 | PxContactPairHeaderFlag::eREMOVED_ACTOR_1))
+            return;
+        if (pairHeader.actors[0] == pairHeader.actors[1]) return;
+
+        const uint64_t ref0 = reinterpret_cast<uint64_t>(pairHeader.actors[0]->userData);
+        const uint64_t ref1 = reinterpret_cast<uint64_t>(pairHeader.actors[1]->userData);
+
+        for (PxU32 i = 0; i < nbPairs; i++)
         {
-            uint64_t ref0 = reinterpret_cast<const uint64_t>(pairHeader.actors[0]->userData);
-            uint64_t ref1 = reinterpret_cast<const uint64_t>(pairHeader.actors[1]->userData);
-
-            bool isTrigger = false;
-            // Contact information
-            APIVec3 normal = {0, 0, 0};
-            APIVec3 position = {0, 0, 0};
-            APIVec3 impulse = {0, 0, 0};
-            float separation = 100;
-
-
-            const physx::PxU32 bufferSize = 32;
-            physx::PxContactPairPoint contacts[bufferSize];
-
-
-            for (physx::PxU32 i = 0; i < nbPairs; i++)
-            {
-                const physx::PxU32 nbContacts = pairs[i].contactCount;
-
-                if(nbContacts == 0) continue;
-
-                pairs[i].extractContacts(contacts, bufferSize);
-
-                auto shape0 = pairs[i].shapes[0];
-                auto shape1 = pairs[i].shapes[1];
-                
-                ref0 = reinterpret_cast<const uint64_t>(shape0->getActor()->userData);
-                ref1 = reinterpret_cast<const uint64_t>(shape1->getActor()->userData);
-                
-                if((shape0->getSimulationFilterData().word0 == 1) ||
-                   (shape1->getSimulationFilterData().word0 == 1))
-                {
-                    isTrigger = true;
-                }
-                /*for (int j = 0; j < nbContacts; j++)
-                {
-                    if (std::abs(separation) > std::abs(contacts[j].separation))
-                    {
-                        normal = ToVec3(contacts[j].normal);
-                        position = ToVec3(contacts[j].position);
-                        impulse = ToVec3(contacts[j].impulse);
-                        separation = contacts[j].separation;
-                    }
-
-                    normal = ToVec3(contacts[j].normal);
-                    position = ToVec3(contacts[j].position);
-                    impulse = ToVec3(contacts[j].impulse);
-                    separation = contacts[j].separation;
-
-                }*/
-
-                if (!isTrigger) 
-                {
-                    for (int j = 0; j < nbContacts; j++)
-                    {
-                        normal = ToVec3(contacts[j].normal);
-                        position = ToVec3(contacts[j].position);
-                        impulse = ToVec3(contacts[j].impulse);
-                        separation = contacts[j].separation;
-                        callback(j, nbContacts, ref0, ref1, normal, position, impulse, separation, contacts[j].internalFaceIndex0, contacts[j].internalFaceIndex1);
-                    }
-                }
-
-            }
-
-            if(isTrigger)
+            const PxContactPair& pair = pairs[i];
+            if (pair.flags & (PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1)) continue;
+            if (isTriggerShape(pair.shapes[0]) || isTriggerShape(pair.shapes[1]))
             {
                 triggerCallback(ref0, ref1);
+                return;
             }
-            else 
+        }
+
+        for (PxU32 i = 0; i < nbPairs; i++)
+        {
+            const PxContactPair& pair = pairs[i];
+            if (pair.contactCount == 0) continue;
+            if (pair.flags & (PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1)) continue;
+
+            const PxU32 count = pair.extractContacts(contacts, ContactBufferSize);
+            for (PxU32 j = 0; j < count; j++)
             {
-                //callback(0, 0, ref0, ref1, normal, position, impulse, separation, 0, 0);
+                const PxContactPairPoint& c = contacts[j];
+                callback(static_cast<int>(j), static_cast<int>(count), ref0, ref1, ToVec3(c.normal), ToVec3(c.position),
+                         ToVec3(c.impulse), c.separation, static_cast<int>(c.internalFaceIndex0), static_cast<int>(c.internalFaceIndex1));
             }
         }
     }
@@ -275,10 +228,6 @@ public:
 
 
 void createBV33TriangleMesh(const char* name, physx::PxU32 numVertices, const physx::PxVec3* vertices, physx::PxU32 numTriangles, const physx::PxU32* indices);
-physx::PxHeightFieldDesc createHeighfieldDesc(physx::PxReal* heightmap, physx::PxReal hfScale, physx::PxU32 hfSize);
-
-EXPORT bool createHeighfield(const char* name, physx::PxReal* heightmap, physx::PxReal hfScale, physx::PxU32 hfSize);
-
 EXPORT void createTriangleMesh(const char* name, physx::PxVec3 vertices[], int pointsCount, uint32_t indices[], int triCount);
 
 EXPORT void initLog(DebugLogFunc func, DebugLogErrorFunc func2);

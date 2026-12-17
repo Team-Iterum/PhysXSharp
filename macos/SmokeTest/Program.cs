@@ -84,7 +84,40 @@ if (Environment.GetEnvironmentVariable("SHIPSHIP") is { Length: > 0 } other)
         Console.WriteLine($"ss {step,2}: ship x={x:F3} still at ({sp.x:F3},{sp.y:F3}) contacts={contacts.Count} deepest {deepest}");
     }
 }
+// The rest of the API the server leans on: penetration query, world bounds, collision word, scene teardown.
+{
+    var inside = new APITrans(new Vector3(hullX + 0.6f, 0, 0), Quaternion.identity); // step 4 above: in contact
+    var origin = new APITrans(Vector3.zero, Quaternion.identity);
+    var pen = world.ComputePenetration(shipGeo, stationGeo, inside, origin);
+    var none = world.ComputePenetration(shipGeo, stationGeo, new APITrans(new Vector3(far, 0, 0), Quaternion.identity), origin);
+    Console.WriteLine($"penetration in the hull: dir ({pen.x:F2},{pen.y:F2},{pen.z:F2}) depth {pen.w:F4}; far away: " +
+                      $"({none.x},{none.y},{none.z},{none.w})");
+    var dyn = (DynamicObject)body;
+    dyn.Transform = inside;
+    var b = dyn.GetWorldBounds();
+    Console.WriteLine($"bounds at x={hullX + 0.6f:F3}: ({b.minimum.x:F3}..{b.maximum.x:F3}, {b.minimum.y:F3}..{b.maximum.y:F3})");
+    dyn.Word = 0; // the station's group: the pair is killed
+    contacts.Clear();
+    world.Step(0.02f);
+    int killed = contacts.Count;
+    dyn.Word = 2;
+    dyn.Transform = inside;
+    contacts.Clear();
+    world.Step(0.02f);
+    Console.WriteLine($"contacts in the hull with the station's word: {killed}, with its own word back: {contacts.Count}");
+    world.Destroy();
+    var after = dyn.Transform; // a body of a destroyed scene: an error line, zeros, no crash
+    var again = PhysicsWorldFactory.CreateWorld(Vector3.zero, ccd: true);
+    again.Create();
+    again.CreateDynamic(new[] { shipGeo }, Vector3.zero, Quaternion.identity, PhysicsObjectFlags.DisableGravity, 1f, 5).Thing = new Body("again");
+    again.Step(0.02f);
+    Console.WriteLine($"after the scene went: pose ({after.p.x},{after.p.y},{after.p.z}); a new scene steps");
+    var shipBounds = Bounds(shipModel.Points);
+    bool boundsHoldHull = b.maximum.x - b.minimum.x >= shipBounds.max.x - shipBounds.min.x;
+    if (killed != 0 || contacts.Count == 0 || pen.w <= 0 || none.w != 0 || !boundsHoldHull) { Console.WriteLine("FAIL"); return 1; }
+}
 Console.WriteLine("OK");
+return 0;
 
 static IModelData Load(string path)
 {

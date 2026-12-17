@@ -1,40 +1,154 @@
-// PhysXSharpNative.cpp : Defines the entry point for the application.
-//
+// PhysXSharpNative.cpp : the flat C API behind Iterum.PhysX (IPhysicsAPI). Every EXPORT keeps the signature the
+// managed binding calls; handles are opaque 64-bit refs.
 
 #include "PhysXSharpNative.h"
-#include <map>
-#include <thread>
+#include <atomic>
+#include <cstdlib>
 #include <mutex>
-#include <chrono>
+#include <string>
+#include <unordered_map>
 
 using namespace std;
 using namespace physx;
 
-// Reference lists
-refMap(PxControllerManager)
+#define PHYSXSHARP_NATIVE_VERSION "v1.9.9.3.0 thread-safe registries, inline scene stepping"
 
-map<uint64_t, uint64_t> refOverlaps;
-map<uint64_t, PxController*> refPxControllers;
-map<uint64_t, PxVec3> refControllersDir;
-map<uint64_t, PxControllerCollisionFlags> refControllersFlags;
+static void logError(const string& message)
+{
+	if (debugLogError) debugLogError(message.c_str());
+}
 
-map<uint64_t, PxRigidStatic*> refPxRigidStatics;
-map<uint64_t, map<uint64_t, PxRigidDynamic*>> refPxRigidDynamics;
+static void unknownRef(const char* where, const char* what, uint64_t ref)
+{
+	logError(string("PhysXSharpNative ") + where + ": unknown " + what + " " + to_string(ref));
+}
 
-refMap(PxScene)
-map<uint64_t, std::shared_ptr<ContactReport>> refContactReports;
+// Registry of shared objects (geometry, meshes, materials, query buffers, scenes) by sequential ref.
+// The server's map threads read it all the time (createRigidDynamic, sceneOverlap, sceneRaycast, every per-body call
+// through its scene) while another map thread may add to it (a mine's sphere, an AI's query buffers, a station's
+// meshes): reads take no lock, writers take a mutex. Refs are never reused; a page of slots is allocated on demand.
+// Static storage only: the page directory relies on its zero initialisation (and stays untouched until used).
+template <typename T>
+class RefTable
+{
+	static const uint64_t PageBits = 10;
+	static const uint64_t PageSize = 1ull << PageBits;
+	static const uint64_t MaxPages = 1ull << 16; // 67M refs of a kind
 
-refMap(PxTriangleMesh)
-refMap(PxConvexMesh)
-refMap(PxMaterial)
+	std::atomic<std::atomic<T*>*> pages[MaxPages];
+	std::mutex writeLock;
+	uint64_t next = 0;
 
-uint64_t refTerrain;
-map<uint64_t, PxRigidStatic*> refTerrains;
+	std::atomic<T*>* page(uint64_t ref) const
+	{
+		const uint64_t index = ref >> PageBits;
+		return index < MaxPages ? pages[index].load(std::memory_order_acquire) : nullptr;
+	}
 
-refMapNonPtr(OverlapBuffer)
-refMapNonPtr(RaycastBuffer)
+public:
+	uint64_t add(T* value)
+	{
+		std::lock_guard<std::mutex> lock(writeLock);
+		const uint64_t ref = next++;
+		const uint64_t index = ref >> PageBits;
+		if (index >= MaxPages)
+		{
+			logError("PhysXSharpNative: registry is full");
+			return ref;
+		}
+		std::atomic<T*>* slots = pages[index].load(std::memory_order_relaxed);
+		if (!slots)
+		{
+			slots = new std::atomic<T*>[PageSize];
+			for (uint64_t i = 0; i < PageSize; i++) slots[i].store(nullptr, std::memory_order_relaxed);
+			pages[index].store(slots, std::memory_order_release);
+		}
+		slots[ref & (PageSize - 1)].store(value, std::memory_order_release);
+		return ref;
+	}
 
-refMapNonPtr(SharedPxGeometry);
+	T* get(uint64_t ref) const
+	{
+		std::atomic<T*>* slots = page(ref);
+		return slots ? slots[ref & (PageSize - 1)].load(std::memory_order_acquire) : nullptr;
+	}
+
+	// Takes the value out; the caller releases it.
+	T* remove(uint64_t ref)
+	{
+		std::lock_guard<std::mutex> lock(writeLock);
+		std::atomic<T*>* slots = page(ref);
+		return slots ? slots[ref & (PageSize - 1)].exchange(nullptr, std::memory_order_acq_rel) : nullptr;
+	}
+};
+
+struct ControllerData
+{
+	PxController* controller;
+	PxVec3 direction;
+	PxControllerCollisionFlags flags;
+};
+
+// One scene and its actors. The dynamics map is touched only by the thread that owns the scene (the server's map
+// thread): create, destroy, every per-body call and the step.
+struct SceneData
+{
+	PxScene* scene = nullptr;
+	PxControllerManager* controllers = nullptr;
+	ContactReport report;
+	unordered_map<uint64_t, PxRigidDynamic*> dynamics;
+
+	SceneData(ContactReportCallbackFunc func, TriggerReportCallbackFunc triggerFunc) : report(func, triggerFunc) {}
+};
+
+static RefTable<SceneData> gScenes;
+static RefTable<PxGeometryHolder> gGeometries;
+static RefTable<PxConvexMesh> gConvexMeshes;
+static RefTable<PxTriangleMesh> gTriangleMeshes;
+static RefTable<PxMaterial> gMaterials;
+static RefTable<PxHitOverlapBuffer> gOverlapBuffers;
+static RefTable<PxHitRaycastBuffer> gRaycastBuffers;
+
+// Actor refs (rigid bodies, statics, terrains, characters) come from one counter: unique across scenes, so the
+// statics, terrains and characters (looked up by ref alone) never collide, and a ref names one actor in its scene.
+static std::atomic<uint64_t> gActorRefs(0);
+static uint64_t nextActorRef() { return gActorRefs.fetch_add(1, std::memory_order_relaxed); }
+
+// Actors looked up by ref alone: rare (the server makes none of them), so one mutex.
+static std::mutex gActorsLock;
+static unordered_map<uint64_t, PxRigidStatic*> gStatics;
+static unordered_map<uint64_t, PxRigidStatic*> gTerrains;
+static unordered_map<uint64_t, ControllerData*> gControllers;
+
+// Cooking parameters are global state of PxCooking: one cook at a time.
+static std::mutex gCookingLock;
+
+template <typename Map>
+static typename Map::mapped_type findLocked(Map& map, uint64_t ref)
+{
+	std::lock_guard<std::mutex> lock(gActorsLock);
+	const auto it = map.find(ref);
+	return it == map.end() ? nullptr : it->second;
+}
+
+template <typename Map>
+static typename Map::mapped_type takeLocked(Map& map, uint64_t ref)
+{
+	std::lock_guard<std::mutex> lock(gActorsLock);
+	const auto it = map.find(ref);
+	if (it == map.end()) return nullptr;
+	const auto value = it->second;
+	map.erase(it);
+	return value;
+}
+
+static PxRigidDynamic* dynamicOf(uint64_t refScene, uint64_t ref)
+{
+	SceneData* scene = gScenes.get(refScene);
+	if (!scene) return nullptr;
+	const auto it = scene->dynamics.find(ref);
+	return it == scene->dynamics.end() ? nullptr : it->second;
+}
 
 // Global
 PxPhysics* gPhysics = nullptr;
@@ -46,48 +160,55 @@ PxDefaultCpuDispatcher*	gDispatcher = nullptr;
 
 std::shared_ptr<ErrorCallback> gErrorCallback;
 
-// locksteps
-//std::mutex step_mutex;
-//#define lock_step() const std::lock_guard<std::mutex> lockStep(step_mutex);
 
+/// CHARACTERS
 EXPORT void characterUpdate(uint64_t ref, float elapsed, float minDist)
 {
-	//lock_step()
-	refControllersFlags[ref] = refPxControllers[ref]->move(refControllersDir[ref], minDist, elapsed, PxControllerFilters());
+	ControllerData* data = findLocked(gControllers, ref);
+	if (!data) return unknownRef("characterUpdate", "character", ref);
+	data->flags = data->controller->move(data->direction, minDist, elapsed, PxControllerFilters());
 }
 
 
 EXPORT void charactersUpdate(uint64_t refScene, float elapsed, float minDist)
 {
-	//lock_step()
-	const auto controllers = refPxControllerManagers[refScene];
-	for (size_t i = 0; i < controllers->getNbControllers(); i++)
+	SceneData* scene = gScenes.get(refScene);
+	if (!scene) return unknownRef("charactersUpdate", "scene", refScene);
+
+	const auto controllers = scene->controllers;
+	for (PxU32 i = 0; i < controllers->getNbControllers(); i++)
 	{
 		const auto controller = controllers->getController(i);
-		const auto ref = reinterpret_cast<uint64_t>(controller->getUserData());
-
-		refControllersFlags[ref] = controller->move(refControllersDir[ref], minDist, elapsed, PxControllerFilters());
-		
+		const auto data = static_cast<ControllerData*>(controller->getUserData());
+		if (data) data->flags = controller->move(data->direction, minDist, elapsed, PxControllerFilters());
 	}
 }
 
 
 EXPORT void setControllerDirection(uint64_t ref, APIVec3 dir)
 {
-	refControllersDir[ref] = ToPxVec3(dir);
+	if (ControllerData* data = findLocked(gControllers, ref)) data->direction = ToPxVec3(dir);
 }
 
 EXPORT void setControllerHeight(uint64_t ref, PxReal height)
 {
-	refPxControllers[ref]->resize(height);
+	if (ControllerData* data = findLocked(gControllers, ref)) data->controller->resize(height);
 }
 
-EXPORT bool isControllerCollisionUp(uint64_t ref) { return refControllersFlags[ref].isSet(PxControllerCollisionFlag::eCOLLISION_UP); }
-EXPORT bool isControllerCollisionDown(uint64_t ref) { return refControllersFlags[ref].isSet(PxControllerCollisionFlag::eCOLLISION_DOWN); }
-EXPORT bool isControllerCollisionSides(uint64_t ref) { return refControllersFlags[ref].isSet(PxControllerCollisionFlag::eCOLLISION_SIDES); }
+static bool controllerFlag(uint64_t ref, PxControllerCollisionFlag::Enum flag)
+{
+	ControllerData* data = findLocked(gControllers, ref);
+	return data && data->flags.isSet(flag);
+}
+
+EXPORT bool isControllerCollisionUp(uint64_t ref) { return controllerFlag(ref, PxControllerCollisionFlag::eCOLLISION_UP); }
+EXPORT bool isControllerCollisionDown(uint64_t ref) { return controllerFlag(ref, PxControllerCollisionFlag::eCOLLISION_DOWN); }
+EXPORT bool isControllerCollisionSides(uint64_t ref) { return controllerFlag(ref, PxControllerCollisionFlag::eCOLLISION_SIDES); }
 EXPORT bool isControllerMovingUp(uint64_t ref) {
+	ControllerData* data = findLocked(gControllers, ref);
+	if (!data) return false;
 	PxControllerState state;
-	refPxControllers[ref]->getState(state);
+	data->controller->getState(state);
 	return state.isMovingUp;
 }
 
@@ -97,175 +218,138 @@ EXPORT bool isControllerMovingUp(uint64_t ref) {
 ////// OVERLAPS
 EXPORT uint64_t createOverlapBuffer(uint32_t max)
 {
-
-	uint64_t insertRef = 0;
-
-	if (max <= 100) {
-		insertRef = refCountOverlapBuffer++;
-		OverlapBuffer buffer = std::make_shared<OverlapBufferN<100>>(max);
-		refOverlapBuffers.insert({ insertRef, buffer });
-	}
-	else if (max <= 1000) {
-		insertRef = refCountOverlapBuffer++;
-		OverlapBuffer buffer = std::make_shared<OverlapBufferN<1000>>(max);
-		refOverlapBuffers.insert({ insertRef, buffer });
-	}
-	else if (max <= 5000) {
-		insertRef = refCountOverlapBuffer++;
-		OverlapBuffer buffer = std::make_shared<OverlapBufferN<5000>>(max);
-		refOverlapBuffers.insert({ insertRef, buffer });
-	}
-	else if (max <= 15000) {
-		insertRef = refCountOverlapBuffer++;
-		OverlapBuffer buffer = std::make_shared<OverlapBufferN<15000>>(max);
-		refOverlapBuffers.insert({ insertRef, buffer });
-	}
-	
-	
-	return insertRef;
+	if (max <= 100) return gOverlapBuffers.add(new OverlapBufferN<100>(max));
+	if (max <= 1000) return gOverlapBuffers.add(new OverlapBufferN<1000>(max));
+	if (max <= 5000) return gOverlapBuffers.add(new OverlapBufferN<5000>(max));
+	if (max > 15000) logError("PhysXSharpNative createOverlapBuffer: " + to_string(max) + " hits asked, 15000 given");
+	return gOverlapBuffers.add(new OverlapBufferN<15000>(max > 15000 ? 15000 : max));
 }
 
 ///
 /// RAYCASTS
 EXPORT uint64_t createRaycastBuffer(uint32_t max)
 {
-	uint64_t insertRef = 0;
-
-	if (max <= 10) {
-		insertRef = refCountRaycastBuffer++;
-		RaycastBuffer buffer = std::make_shared<RaycastBufferN<10>>(max);
-		refRaycastBuffers.insert({ insertRef, buffer });
-	}
-	else if (max <= 100) {
-		insertRef = refCountRaycastBuffer++;
-		RaycastBuffer buffer = std::make_shared<RaycastBufferN<100>>(max);
-		refRaycastBuffers.insert({ insertRef, buffer });
-	}
-
-	return insertRef;
+	if (max <= 10) return gRaycastBuffers.add(new RaycastBufferN<10>(max));
+	if (max > 100) logError("PhysXSharpNative createRaycastBuffer: " + to_string(max) + " hits asked, 100 given");
+	return gRaycastBuffers.add(new RaycastBufferN<100>(max > 100 ? 100 : max));
 }
 
 EXPORT void cleanupRaycastBuffer(uint64_t ref)
 {
-	refRaycastBuffers[ref] = nullptr;
-	refRaycastBuffers.erase(ref);
+	delete gRaycastBuffers.remove(ref);
 }
 
 EXPORT void cleanupOverlapBuffer(uint64_t ref)
 {
-	refOverlapBuffers[ref] = nullptr;
-	refOverlapBuffers.erase(ref);
+	delete gOverlapBuffers.remove(ref);
 }
 
 
 EXPORT int sceneRaycast(uint64_t refScene, uint64_t refRaycastBuffer, APIVec3 origin, APIVec3 unitDir, float distance, RaycastCallback callback)
 {
-    // lock_step()
-    
-    auto buffer = *refRaycastBuffers[refRaycastBuffer];
+	SceneData* scene = gScenes.get(refScene);
+	PxHitRaycastBuffer* hits = gRaycastBuffers.get(refRaycastBuffer);
+	if (!scene) { unknownRef("sceneRaycast", "scene", refScene); return 0; }
+	if (!hits) { unknownRef("sceneRaycast", "raycast buffer", refRaycastBuffer); return 0; }
 
-    refPxScenes[refScene]->raycast(ToVec3(origin), ToVec3(unitDir), distance, buffer);
-    
-    for (PxU32 i = 0; i < buffer.nbTouches; ++i)
-    {
-        const auto touch = buffer.touches[i];
-        const auto ref = reinterpret_cast<uint64_t>(touch.actor->userData);
-        
-        callback(i, ref, touch.distance, ToVec3(touch.position), ToVec3(touch.normal));
-    }
+	// The buffer's hit array, with this query's own counters.
+	PxHitRaycastBuffer buffer(hits->touches, hits->maxNbTouches);
+	scene->scene->raycast(ToPxVec3(origin), ToPxVec3(unitDir), distance, buffer);
 
-    return buffer.nbTouches;
+	for (PxU32 i = 0; i < buffer.nbTouches; ++i)
+	{
+		const auto& touch = buffer.touches[i];
+		const auto ref = reinterpret_cast<uint64_t>(touch.actor->userData);
+
+		callback(i, ref, touch.distance, ToVec3(touch.position), ToVec3(touch.normal));
+	}
+
+	return buffer.nbTouches;
 }
 
 
 EXPORT int sceneOverlap(uint64_t refScene, uint64_t refBuffer, uint64_t* refs, uint64_t refGeo, APIVec3 pos, uint32_t allDynamicStatic)
 {
-	// lock_step()
-
-    auto buffer = *refOverlapBuffers[refBuffer];
+	SceneData* scene = gScenes.get(refScene);
+	PxHitOverlapBuffer* hits = gOverlapBuffers.get(refBuffer);
+	PxGeometryHolder* geometry = gGeometries.get(refGeo);
+	if (!scene) { unknownRef("sceneOverlap", "scene", refScene); return 0; }
+	if (!hits) { unknownRef("sceneOverlap", "overlap buffer", refBuffer); return 0; }
+	if (!geometry) { unknownRef("sceneOverlap", "geometry", refGeo); return 0; }
 
 	auto flags = PxQueryFilterData(PxQueryFlag::eDYNAMIC | PxQueryFlag::eSTATIC);
 	if (allDynamicStatic == 1) flags = PxQueryFilterData(PxQueryFlag::eDYNAMIC);
 	if (allDynamicStatic == 2) flags = PxQueryFilterData(PxQueryFlag::eSTATIC);
 
-    refPxScenes[refScene]->overlap(*refSharedPxGeometrys[refGeo], PxTransform(ToPxVec3(pos)), buffer, flags);
+	PxHitOverlapBuffer buffer(hits->touches, hits->maxNbTouches);
+	scene->scene->overlap(geometry->any(), PxTransform(ToPxVec3(pos)), buffer, flags);
 
-
-    for (PxU32 i = 0; i < buffer.nbTouches; ++i)
-    {
-        const auto touch = buffer.touches[i];
-        const auto ref = reinterpret_cast<uint64_t>(touch.actor->userData);
-		refs[i] = ref;
-     
-    }
+	for (PxU32 i = 0; i < buffer.nbTouches; ++i)
+		refs[i] = reinterpret_cast<uint64_t>(buffer.touches[i].actor->userData);
 
 	return buffer.nbTouches;
-    
 }
 
 
 EXPORT uint64_t createSphereGeometry(float radius)
 {
-	const SharedPxGeometry geo = std::make_shared<PxSphereGeometry>(radius);
-	insertMapNoUserData(SharedPxGeometry, geo)
-	return insertRef;
+	return gGeometries.add(new PxGeometryHolder(PxSphereGeometry(radius)));
 }
 
 EXPORT uint64_t createCapsuleGeometry(PxReal radius, PxReal halfHeight)
 {
-	const SharedPxGeometry geo = std::make_shared<PxCapsuleGeometry>(radius, halfHeight);
-	insertMapNoUserData(SharedPxGeometry, geo)
-	return insertRef;
+	return gGeometries.add(new PxGeometryHolder(PxCapsuleGeometry(radius, halfHeight)));
 }
 
 template<PxConvexMeshCookingType::Enum convexMeshCookingType, bool directInsertion, PxU32 gaussMapLimit>
 uint64_t createConvexMesh(PxU32 numVerts, const PxVec3* verts)
 {
-	PxCookingParams params = gCooking->getParams();
-
-	// Use the new (default) PxConvexMeshCookingType::eQUICKHULL
-	params.convexMeshCookingType = convexMeshCookingType;
-
-	// If the gaussMapLimit is chosen higher than the number of output vertices, no gauss map is added to the convex mesh data (here 256).
-	// If the gaussMapLimit is chosen lower than the number of output vertices, a gauss map is added to the convex mesh data (here 16).
-	params.gaussMapLimit = gaussMapLimit;
-	gCooking->setParams(params);
-
-	// Setup the convex mesh descriptor
-	PxConvexMeshDesc desc;
-
-	// We provide points only, therefore the PxConvexFlag::eCOMPUTE_CONVEX flag must be specified
-	desc.points.data = verts;
-	desc.points.count = numVerts;
-	desc.points.stride = sizeof(PxVec3);
-	desc.flags = PxConvexFlag::eCOMPUTE_CONVEX;
-
-	PxU32 meshSize = 0;
 	PxConvexMesh* convex = nullptr;
-
-	if(directInsertion)
 	{
-		// Directly insert mesh into PhysX
-		convex = gCooking->createConvexMesh(desc, gPhysics->getPhysicsInsertionCallback());
-		PXS_ASSERT(convex)
+		std::lock_guard<std::mutex> lock(gCookingLock);
+
+		PxCookingParams params = gCooking->getParams();
+
+		// Use the new (default) PxConvexMeshCookingType::eQUICKHULL
+		params.convexMeshCookingType = convexMeshCookingType;
+
+		// If the gaussMapLimit is chosen higher than the number of output vertices, no gauss map is added to the convex mesh data (here 256).
+		// If the gaussMapLimit is chosen lower than the number of output vertices, a gauss map is added to the convex mesh data (here 16).
+		params.gaussMapLimit = gaussMapLimit;
+		gCooking->setParams(params);
+
+		// Setup the convex mesh descriptor
+		PxConvexMeshDesc desc;
+
+		// We provide points only, therefore the PxConvexFlag::eCOMPUTE_CONVEX flag must be specified
+		desc.points.data = verts;
+		desc.points.count = numVerts;
+		desc.points.stride = sizeof(PxVec3);
+		desc.flags = PxConvexFlag::eCOMPUTE_CONVEX;
+
+		if(directInsertion)
+		{
+			// Directly insert mesh into PhysX
+			convex = gCooking->createConvexMesh(desc, gPhysics->getPhysicsInsertionCallback());
+			PXS_ASSERT(convex)
+		}
+		else
+		{
+			// Serialize the cooked mesh into a stream.
+			PxDefaultMemoryOutputStream outStream;
+			bool res = gCooking->cookConvexMesh(desc, outStream);
+			PX_UNUSED(res);
+			PXS_ASSERT(res)
+
+			// Create the mesh from a stream.
+			PxDefaultMemoryInputData inStream(outStream.getData(), outStream.getSize());
+			convex = gPhysics->createConvexMesh(inStream);
+			PXS_ASSERT(convex)
+		}
 	}
-	else
-	{
-		// Serialize the cooked mesh into a stream.
-		PxDefaultMemoryOutputStream outStream;
-		bool res = gCooking->cookConvexMesh(desc, outStream);
-		PX_UNUSED(res);
-		PXS_ASSERT(res)
 
-		// Create the mesh from a stream.
-		PxDefaultMemoryInputData inStream(outStream.getData(), outStream.getSize());
-		convex = gPhysics->createConvexMesh(inStream);
-		PXS_ASSERT(convex)
-	}
-
-	insertMapNoUserData(PxConvexMesh, convex)
-
-	return insertRef;
+	if (!convex) logError("PhysXSharpNative createConvexMesh: cooking failed (" + to_string(numVerts) + " points)");
+	return gConvexMeshes.add(convex);
 }
 
 void createBV33TriangleMesh(const char* name, PxU32 numVertices, const PxVec3* vertices, PxU32 numTriangles, const PxU32* indices)
@@ -278,6 +362,7 @@ void createBV33TriangleMesh(const char* name, PxU32 numVertices, const PxVec3* v
 	meshDesc.triangles.data = indices;
 	meshDesc.triangles.stride = 3 * sizeof(PxU32);
 
+	std::lock_guard<std::mutex> lock(gCookingLock);
 	PxCookingParams params = gCooking->getParams();
 
 	params.midphaseDesc = PxMeshMidPhase::eBVH33;
@@ -327,7 +412,7 @@ void setupCommonCookingParams(PxCookingParams& params, bool skipMeshCleanup, boo
 void createBV34TriangleMesh(const char* name, PxU32 numVertices, const PxVec3* vertices, PxU32 numTriangles, const PxU32* indices,
     bool skipMeshCleanup, bool skipEdgeData, const PxU32 numTrisPerLeaf)
 {
-    
+
 
     PxTriangleMeshDesc meshDesc;
     meshDesc.points.count = numVertices;
@@ -337,6 +422,7 @@ void createBV34TriangleMesh(const char* name, PxU32 numVertices, const PxVec3* v
     meshDesc.triangles.data = indices;
     meshDesc.triangles.stride = 3 * sizeof(PxU32);
 
+    std::lock_guard<std::mutex> lock(gCookingLock);
     PxCookingParams params = gCooking->getParams();
 
     // Create BVH34 midphase
@@ -356,7 +442,7 @@ void createBV34TriangleMesh(const char* name, PxU32 numVertices, const PxVec3* v
 
 
     gCooking->setParams(params);
-    
+
     PxDefaultFileOutputStream outBuffer(name);
     gCooking->cookTriangleMesh(meshDesc, outBuffer);
 
@@ -379,176 +465,163 @@ void createTriangleMesh(const char* name, PxVec3 vertices[], int pointsCount, ui
 
 uint64_t loadTriangleMesh(const char* name)
 {
+	PxTriangleMesh* triMesh = nullptr;
 	PxDefaultFileInputData stream(name);
-	auto triMesh = gPhysics->createTriangleMesh(stream);
+	if (stream.isValid()) triMesh = gPhysics->createTriangleMesh(stream);
 
-	PXS_ASSERT(triMesh)
-	insertMapNoUserData(PxTriangleMesh, triMesh)
-
-	return insertRef;
+	if (!triMesh) logError(string("PhysXSharpNative loadTriangleMesh: cannot load '") + (name ? name : "") + "'");
+	return gTriangleMeshes.add(triMesh);
 }
 
 EXPORT uint64_t createConvexMesh(APIVec3* vertices, int pointsCount)
 {
-	//lock_step()
-
 	const auto verticesPx = reinterpret_cast<PxVec3*>(vertices);
-	return createConvexMesh<PxConvexMeshCookingType::eQUICKHULL, true, 256>(pointsCount, verticesPx);
+	return createConvexMesh<PxConvexMeshCookingType::eQUICKHULL, true, 32>(pointsCount, verticesPx);
 
 }
 EXPORT void cleanupTriangleMesh(uint64_t ref)
 {
-	//lock_step()
-	
-	refPxTriangleMeshs[ref]->release();
-	refPxTriangleMeshs[ref] = nullptr;
-	refPxTriangleMeshs.erase(ref);
+	if (PxTriangleMesh* mesh = gTriangleMeshes.remove(ref)) mesh->release();
 }
 
 EXPORT void cleanupConvexMesh(uint64_t ref)
 {
-	//lock_step()
-	
-	refPxConvexMeshs[ref]->release();
-	refPxConvexMeshs[ref] = nullptr;
-	refPxConvexMeshs.erase(ref);
+	if (PxConvexMesh* mesh = gConvexMeshes.remove(ref)) mesh->release();
 }
 
 EXPORT uint64_t createBoxGeometry(APIVec3 half)
 {
-	//lock_step()
-
-	const auto geo = std::make_shared<PxBoxGeometry>(ToPxVec3(half));
-	const auto insertRef = refCountSharedPxGeometry++;
-  	refSharedPxGeometrys.insert({insertRef, geo});
-
-	return insertRef;
+	return gGeometries.add(new PxGeometryHolder(PxBoxGeometry(ToPxVec3(half))));
 }
 EXPORT void cleanupGeometry(uint64_t ref)
 {
-	//lock_step()
-	refSharedPxGeometrys.erase(ref);
+	delete gGeometries.remove(ref);
 }
 
-void setupGeometryType(int type, int refGeoCount, uint64_t refGeo[], PxRigidActor* rigid, PxMaterial& mat)
+// geoType: 1 a shared simple geometry (createSphere/Box/CapsuleGeometry), 2 a convex mesh, 3 a triangle mesh.
+static bool geometryOf(int geoType, uint64_t ref, PxGeometryHolder& out)
 {
-    for (int i = 0; i < refGeoCount; i++)
-    {
-        if(type == 1)
-        {
-            PxRigidActorExt::createExclusiveShape(*rigid, *refSharedPxGeometrys[refGeo[i]], mat);
-        }
-        else if(type == 2)
-        {
-            PxConvexMeshGeometry geo;
-            geo.convexMesh = refPxConvexMeshs[refGeo[i]];
-            
-            PxRigidActorExt::createExclusiveShape(*rigid, geo, mat);
-        }
-        else if(type == 3)
-        {
-            PxTriangleMeshGeometry geo;
-            geo.triangleMesh = refPxTriangleMeshs[refGeo[i]];
-            
-            PxRigidActorExt::createExclusiveShape(*rigid, geo, mat);
-            
-        }
-    }
+	if (geoType == 1)
+	{
+		const PxGeometryHolder* geometry = gGeometries.get(ref);
+		if (!geometry) return false;
+		out = *geometry;
+		return true;
+	}
+	if (geoType == 2)
+	{
+		PxConvexMesh* mesh = gConvexMeshes.get(ref);
+		if (!mesh) return false;
+		out.storeAny(PxConvexMeshGeometry(mesh));
+		return true;
+	}
+	if (geoType == 3)
+	{
+		PxTriangleMesh* mesh = gTriangleMeshes.get(ref);
+		if (!mesh) return false;
+		out.storeAny(PxTriangleMeshGeometry(mesh));
+		return true;
+	}
+	return false;
+}
+
+static void setupGeometryType(int type, int refGeoCount, const uint64_t refGeo[], PxRigidActor& rigid, PxMaterial& mat)
+{
+	for (int i = 0; i < refGeoCount; i++)
+	{
+		PxGeometryHolder geometry;
+		if (!geometryOf(type, refGeo[i], geometry))
+		{
+			unknownRef("createRigid", type == 1 ? "geometry" : type == 2 ? "convex mesh" : type == 3 ? "triangle mesh" : "geometry type", refGeo[i]);
+			continue;
+		}
+		PxRigidActorExt::createExclusiveShape(rigid, geometry.any(), mat);
+	}
 }
 
 /// RIGID STATIC
 // create
 EXPORT uint64_t createRigidStatic(int geoType, uint64_t refGeo, uint64_t refScene, uint64_t refMat, APIVec3 pos, APIQuat quat, bool isTrigger)
 {
-	//lock_step()
+	const uint64_t ref = nextActorRef();
+	SceneData* scene = gScenes.get(refScene);
+	PxMaterial* material = gMaterials.get(refMat);
+	if (!scene) { unknownRef("createRigidStatic", "scene", refScene); return ref; }
+	if (!material) { unknownRef("createRigidStatic", "material", refMat); return ref; }
 
-	const auto rigid = gPhysics->createRigidStatic(PxTransform(ToVec3(pos), ToQuat(quat)));
-	
-	
-	const auto insertRef = refOverlaps[refScene]++;
-	refPxRigidStatics.insert({insertRef, rigid});
-	rigid->userData = reinterpret_cast<void*>(insertRef);
+	const auto rigid = gPhysics->createRigidStatic(PxTransform(ToPxVec3(pos), ToPxQuat(quat)));
+	rigid->userData = reinterpret_cast<void*>(ref);
 
-    uint64_t refGeoArr[] = { refGeo };
-	setupGeometryType(geoType, 1, refGeoArr, rigid, *refPxMaterials[refMat]);
-	
-    if(isTrigger)
-    {
-        PxShape* triggerShape;
-        rigid->getShapes(&triggerShape, 1);
-        triggerShape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, true);
-        triggerShape->setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, true);
-        
-        PxFilterData filterData;
-        filterData.word0 = 1;
-        
-        triggerShape->setSimulationFilterData(filterData);
+	const uint64_t refGeoArr[] = { refGeo };
+	setupGeometryType(geoType, 1, refGeoArr, *rigid, *material);
 
-    }
-    
-	refPxScenes[refScene]->addActor(*rigid);
-	
-	return insertRef;
+	if (isTrigger && rigid->getNbShapes() > 0)
+	{
+		PxShape* triggerShape;
+		rigid->getShapes(&triggerShape, 1);
+		triggerShape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, true);
+		triggerShape->setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, true);
+
+		PxFilterData filterData;
+		filterData.word0 = 1;
+
+		triggerShape->setSimulationFilterData(filterData);
+	}
+
+	scene->scene->addActor(*rigid);
+	{
+		std::lock_guard<std::mutex> lock(gActorsLock);
+		gStatics.emplace(ref, rigid);
+	}
+	return ref;
 }
 EXPORT void destroyRigidStatic(uint64_t ref)
 {
-	//lock_step()
-	
-	const auto actor = refPxRigidStatics[ref];
-	actor->getScene()->removeActor(*actor);
-	
-	refPxRigidStatics[ref]->release();
-	refPxRigidStatics[ref] = nullptr;
-	refPxRigidStatics.erase(ref);
+	PxRigidStatic* actor = takeLocked(gStatics, ref);
+	if (!actor) return unknownRef("destroyRigidStatic", "static", ref);
+	if (PxScene* scene = actor->getScene()) scene->removeActor(*actor);
+	actor->release();
 }
 
 EXPORT void destroyTerrain(uint64_t ref)
 {
-	//lock_step()
-
-	const auto actor = refTerrains[ref];
-	actor->getScene()->removeActor(*actor);
-
-	refTerrains[ref]->release();
-	refTerrains[ref] = nullptr;
-	refTerrains.erase(ref);
+	PxRigidStatic* actor = takeLocked(gTerrains, ref);
+	if (!actor) return unknownRef("destroyTerrain", "terrain", ref);
+	if (PxScene* scene = actor->getScene()) scene->removeActor(*actor);
+	actor->release();
 }
 
 EXPORT APIVec3 getTerrainPosition(uint64_t ref)
 {
-	//lock_step()
-
-	return ToVec3(refTerrains[ref]->getGlobalPose().p);
+	PxRigidStatic* actor = findLocked(gTerrains, ref);
+	if (!actor) return APIVec3();
+	return ToVec3(actor->getGlobalPose().p);
 }
 
 EXPORT void setTerrainPosition(uint64_t ref, APIVec3 p)
 {
-	//lock_step()
-
-	refPxRigidStatics[ref]->setGlobalPose(PxTransform(ToPxVec3(p)));
+	if (PxRigidStatic* actor = findLocked(gTerrains, ref)) actor->setGlobalPose(PxTransform(ToPxVec3(p)));
 }
 
 
 // get
 EXPORT APIVec3 getRigidStaticPosition(uint64_t ref)
 {
-	//lock_step()
-	
- 	return ToVec3(refPxRigidStatics[ref]->getGlobalPose().p);
+	PxRigidStatic* actor = findLocked(gStatics, ref);
+	if (!actor) return APIVec3();
+	return ToVec3(actor->getGlobalPose().p);
 }
 EXPORT APIQuat getRigidStaticRotation(uint64_t ref)
 {
-	//lock_step()
-	
-	return ToQuat(refPxRigidStatics[ref]->getGlobalPose().q);
+	PxRigidStatic* actor = findLocked(gStatics, ref);
+	if (!actor) return APIQuat();
+	return ToQuat(actor->getGlobalPose().q);
 }
 
 // set
 EXPORT void setRigidDynamicLockFlag(uint64_t refScene, uint64_t ref, PxRigidDynamicLockFlag::Enum lockFlag, bool value)
 {
-	//lock_step()
-
-	refPxRigidDynamics[refScene][ref]->setRigidDynamicLockFlag(lockFlag, value);
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->setRigidDynamicLockFlag(lockFlag, value);
 }
 
 
@@ -556,167 +629,158 @@ EXPORT void setRigidDynamicLockFlag(uint64_t refScene, uint64_t ref, PxRigidDyna
 // set
 EXPORT void setRigidStaticPosition(uint64_t ref, APIVec3 p)
 {
-	//lock_step()
-	
-	refPxRigidStatics[ref]->setGlobalPose(PxTransform(ToPxVec3(p)));
+	// Keeps the rotation (it used to reset it to identity).
+	PxRigidStatic* actor = findLocked(gStatics, ref);
+	if (!actor) return;
+	PxTransform pose = actor->getGlobalPose();
+	pose.p = ToPxVec3(p);
+	actor->setGlobalPose(pose);
 }
 EXPORT void setRigidStaticRotation(uint64_t ref, APIQuat q)
 {
-	//lock_step()
-	
-	refPxRigidStatics[ref]->setGlobalPose(PxTransform(ToQuat(q)));	
+	// Keeps the position (it used to reset it to the origin).
+	PxRigidStatic* actor = findLocked(gStatics, ref);
+	if (!actor) return;
+	PxTransform pose = actor->getGlobalPose();
+	pose.q = ToPxQuat(q);
+	actor->setGlobalPose(pose);
 }
 
 /// RIGID DYNAMIC
 // set
 EXPORT void setRigidDynamicTransform(uint64_t refScene, uint64_t ref, APITransform t)
 {
-	//lock_step()
-	if (refPxRigidDynamics[refScene][ref] == nullptr) return;
-
-	refPxRigidDynamics[refScene][ref]->setGlobalPose(ToPxTrans(t));
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->setGlobalPose(ToPxTrans(t));
 }
 
 
-EXPORT APIBounds3 getBounds(uint64_t refScene, uint64_t ref, float inflation = 1.01F)
+// The managed binding passes no inflation (getBounds(scene, ref)): the old third parameter read a stray register.
+EXPORT APIBounds3 getBounds(uint64_t refScene, uint64_t ref)
 {
-	//lock_step()
-	const auto bounds = refPxRigidDynamics[refScene][ref]->getWorldBounds(inflation);
+	PxRigidDynamic* rigid = dynamicOf(refScene, ref);
+	if (!rigid) return APIBounds3();
+	const auto bounds = rigid->getWorldBounds(1.01f);
 	return ToBounds3(bounds);
 }
 
 
 EXPORT void setRigidDynamicKinematicTarget(uint64_t refScene, uint64_t ref, APITransform t)
 {
-	//lock_step()
-	
-	refPxRigidDynamics[refScene][ref]->setKinematicTarget(ToPxTrans(t));
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->setKinematicTarget(ToPxTrans(t));
 }
 
 
 EXPORT void setRigidDynamicLinearVelocity(uint64_t refScene, uint64_t ref, APIVec3 v)
 {
-	//lock_step()
-	
-	refPxRigidDynamics[refScene][ref]->setLinearVelocity(ToPxVec3(v), true);
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->setLinearVelocity(ToPxVec3(v), true);
 }
 
 EXPORT APIVec3 getRigidDynamicLinearVelocity(uint64_t refScene, uint64_t ref)
 {
-	//lock_step()
-
-	return ToVec3(refPxRigidDynamics[refScene][ref]->getLinearVelocity());
+	PxRigidDynamic* rigid = dynamicOf(refScene, ref);
+	if (!rigid) return APIVec3();
+	return ToVec3(rigid->getLinearVelocity());
 }
 
 EXPORT void setRigidDynamicLinearDamping(uint64_t refScene, uint64_t ref, float v)
 {
-	//lock_step()
-
-	refPxRigidDynamics[refScene][ref]->setLinearDamping(v);
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->setLinearDamping(v);
 }
 
 EXPORT void setRigidDynamicAngularDamping(uint64_t refScene, uint64_t ref, float v)
 {
-	//lock_step()
-
-	refPxRigidDynamics[refScene][ref]->setAngularDamping(v);
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->setAngularDamping(v);
 }
 
 EXPORT void addRigidDynamicForce(uint64_t refScene, uint64_t ref, APIVec3 v, PxForceMode::Enum forceMode)
 {
-	//lock_step()
-
-	refPxRigidDynamics[refScene][ref]->addForce(ToPxVec3(v), forceMode);
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->addForce(ToPxVec3(v), forceMode);
 }
 
 EXPORT void addRigidDynamicTorque(uint64_t refScene, uint64_t ref, APIVec3 v, PxForceMode::Enum forceMode)
 {
-	//lock_step()
-
-	refPxRigidDynamics[refScene][ref]->addTorque(ToPxVec3(v), forceMode);
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->addTorque(ToPxVec3(v), forceMode);
 }
 EXPORT void setRigidDynamicAngularVelocity(uint64_t refScene, uint64_t ref, APIVec3 v)
 {
-	//lock_step()
-	
-	refPxRigidDynamics[refScene][ref]->setAngularVelocity(ToPxVec3(v), true);
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->setAngularVelocity(ToPxVec3(v), true);
 }
 
 
 EXPORT void setRigidDynamicMaxLinearVelocity(uint64_t refScene, uint64_t ref, float v)
 {
-	//lock_step()
-	
 #if PX_PHYSICS_VERSION_MAJOR==4
-	refPxRigidDynamics[refScene][ref]->setMaxLinearVelocity(v);
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->setMaxLinearVelocity(v);
+#else
+	PX_UNUSED(refScene); PX_UNUSED(ref); PX_UNUSED(v);
 #endif
 
 }
 EXPORT void setRigidDynamicMaxAngularVelocity(uint64_t refScene, uint64_t ref, float v)
 {
-	//lock_step()
-	
-	refPxRigidDynamics[refScene][ref]->setMaxAngularVelocity(v);
+	if (PxRigidDynamic* rigid = dynamicOf(refScene, ref)) rigid->setMaxAngularVelocity(v);
 }
 EXPORT void setRigidDynamicWord(uint64_t refScene, uint64_t ref, uint32_t word)
 {
-    //lock_step()
-    
-    PxShape* shape;
-	refPxRigidDynamics[refScene][ref]->getShapes(&shape, 1);
-    
-    auto filterData = shape->getSimulationFilterData();
-    filterData.word1 = word;
-    
-    shape->setSimulationFilterData(filterData);
-    
+	PxRigidDynamic* rigid = dynamicOf(refScene, ref);
+	if (!rigid) return;
+
+	// Every shape of the body (it used to set the first one only).
+	const PxU32 shapeCount = rigid->getNbShapes();
+	for (PxU32 i = 0; i < shapeCount; i++)
+	{
+		PxShape* shape;
+		rigid->getShapes(&shape, 1, i);
+		auto filterData = shape->getSimulationFilterData();
+		filterData.word1 = word;
+		shape->setSimulationFilterData(filterData);
+	}
+	// A pair the old word killed would otherwise stay dead until the two bounds part and meet again.
+	if (PxScene* scene = rigid->getScene()) scene->resetFiltering(*rigid);
 }
 EXPORT void setRigidDynamicDisable(uint64_t refScene, uint64_t ref, bool disabled)
 {
-    //lock_step()
-    const auto flags = refPxRigidDynamics[refScene][ref]->getActorFlags();
-    refPxRigidDynamics[refScene][ref]->setActorFlags(disabled ? flags | PxActorFlag::eDISABLE_SIMULATION :
-                                                     flags & ~PxActorFlag::eDISABLE_SIMULATION);
+	PxRigidDynamic* rigid = dynamicOf(refScene, ref);
+	if (!rigid) return;
+	const auto flags = rigid->getActorFlags();
+	rigid->setActorFlags(disabled ? flags | PxActorFlag::eDISABLE_SIMULATION :
+	                                flags & ~PxActorFlag::eDISABLE_SIMULATION);
 }
 
 // get
 EXPORT APITransform getRigidDynamicTransform(uint64_t refScene, uint64_t ref)
 {
-	//lock_step()
-	auto rigid = refPxRigidDynamics[refScene][ref];
-	if (rigid == nullptr) {
-		debugLogError("nullptr");
-		debugLogError(std::to_string(ref).c_str());
+	PxRigidDynamic* rigid = dynamicOf(refScene, ref);
+	if (!rigid)
+	{
+		logError("PhysXSharpNative getRigidDynamicTransform: unknown body " + to_string(ref) + " in scene " + to_string(refScene));
 		return APITransform();
 	}
-    return ToTrans(rigid->getGlobalPose());
+	return ToTrans(rigid->getGlobalPose());
 }
 
 
 EXPORT APIVec3 getRigidDynamicAngularVelocity(uint64_t refScene, uint64_t ref)
 {
-	//lock_step()
-
-	return ToVec3(refPxRigidDynamics[refScene][ref]->getAngularVelocity());
+	PxRigidDynamic* rigid = dynamicOf(refScene, ref);
+	if (!rigid) return APIVec3();
+	return ToVec3(rigid->getAngularVelocity());
 }
 
 EXPORT float getRigidDynamicMaxAngularVelocity(uint64_t refScene, uint64_t ref)
 {
-	//lock_step()
-	return refPxRigidDynamics[refScene][ref]->getMaxAngularVelocity();
-	
-
+	PxRigidDynamic* rigid = dynamicOf(refScene, ref);
+	return rigid ? rigid->getMaxAngularVelocity() : 0;
 }
 EXPORT float getRigidDynamicMaxLinearVelocity(uint64_t refScene, uint64_t ref)
 {
-	//lock_step()
-
 #if PX_PHYSICS_VERSION_MAJOR==4
-	return refPxRigidDynamics[refScene][ref]->getMaxLinearVelocity();
+	PxRigidDynamic* rigid = dynamicOf(refScene, ref);
+	return rigid ? rigid->getMaxLinearVelocity() : 0;
 #else
+	PX_UNUSED(refScene); PX_UNUSED(ref);
 	return 0;
 #endif
-    
 }
 
 
@@ -724,69 +788,70 @@ EXPORT float getRigidDynamicMaxLinearVelocity(uint64_t refScene, uint64_t ref)
 // create
 EXPORT uint64_t createRigidDynamic(int geoType, int refGeoCount, uint64_t refGeo[], uint64_t refScene, uint64_t refMat, bool kinematic, bool ccd, bool retain, bool disableGravity, bool isTrigger, float mass, unsigned int word, APIVec3 pos, APIQuat quat)
 {
-	//lock_step()
-	
-	const auto rigid = gPhysics->createRigidDynamic(PxTransform(ToVec3(pos), ToQuat(quat)));
+	PX_UNUSED(retain);
+	const uint64_t ref = nextActorRef();
+	SceneData* scene = gScenes.get(refScene);
+	PxMaterial* material = gMaterials.get(refMat);
+	if (!scene) { unknownRef("createRigidDynamic", "scene", refScene); return ref; }
+	if (!material) { unknownRef("createRigidDynamic", "material", refMat); return ref; }
 
-	const auto insertRef = refOverlaps[refScene]++;
-	refPxRigidDynamics[refScene].insert({insertRef, rigid});
-	
-    rigid->userData = reinterpret_cast<void*>(insertRef);
-    
+	const auto rigid = gPhysics->createRigidDynamic(PxTransform(ToPxVec3(pos), ToPxQuat(quat)));
+	rigid->userData = reinterpret_cast<void*>(ref);
+
 	rigid->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, kinematic);
 	if(!kinematic)
 		rigid->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, ccd);
 
-    if(disableGravity)
-        rigid->setActorFlags(PxActorFlag::Enum::eDISABLE_GRAVITY);
-    
+	if(disableGravity)
+		rigid->setActorFlags(PxActorFlag::Enum::eDISABLE_GRAVITY);
+
 	rigid->setMass(mass);
 
-	setupGeometryType(geoType, refGeoCount, refGeo, rigid, *refPxMaterials[refMat]);
-	
-    
-	PxShape** shapesBuffer = new PxShape * [refGeoCount];
-    rigid->getShapes(shapesBuffer, refGeoCount);
+	setupGeometryType(geoType, refGeoCount, refGeo, *rigid, *material);
 
-        
-    PxFilterData filterData;
-    // word0 - common word
-    filterData.word1 = word;
-    // word0 - trigger word
-    if(isTrigger) filterData.word0 = 1;
+	PxFilterData filterData;
+	// word1 - collision group: equal words never collide (filterShader)
+	filterData.word1 = word;
+	// word0 - trigger word
+	if(isTrigger) filterData.word0 = 1;
 
-    for (PxU32 i = 0; i < refGeoCount; ++i)
-    {
-        PxShape* shape = shapesBuffer[i];
-        
-        shape->setSimulationFilterData(filterData);
-    }
-	delete shapesBuffer;
+	const PxU32 shapeCount = rigid->getNbShapes();
+	for (PxU32 i = 0; i < shapeCount; ++i)
+	{
+		PxShape* shape;
+		rigid->getShapes(&shape, 1, i);
+		shape->setSimulationFilterData(filterData);
+	}
 
-	refPxScenes[refScene]->addActor(*rigid);
+	scene->scene->addActor(*rigid);
+	scene->dynamics.emplace(ref, rigid);
 
-	return insertRef;
+	return ref;
 }
 
 
 EXPORT void destroyRigidDynamic(uint64_t refScene, uint64_t ref)
 {
-	//lock_step()
-	
-	const auto actor = refPxRigidDynamics[refScene][ref];
-	actor->getScene()->removeActor(*actor);
-	
-	refPxRigidDynamics[refScene][ref]->release();
-	refPxRigidDynamics[refScene][ref] = nullptr;
-	refPxRigidDynamics[refScene].erase(ref);
+	SceneData* scene = gScenes.get(refScene);
+	if (!scene) return unknownRef("destroyRigidDynamic", "scene", refScene);
+	const auto it = scene->dynamics.find(ref);
+	if (it == scene->dynamics.end()) return unknownRef("destroyRigidDynamic", "body", ref);
+
+	PxRigidDynamic* actor = it->second;
+	scene->dynamics.erase(it);
+	if (PxScene* owner = actor->getScene()) owner->removeActor(*actor);
+	actor->release();
 }
 
 /// CAPSULE CHARACTER
 EXPORT uint64_t createCapsuleCharacter(uint64_t refScene, uint64_t refMat, APIVec3 pos, APIVec3 up, float height, float radius, float stepOffset)
 {
-	//lock_step()
-	const auto insertRef = refOverlaps[refScene]++;
-	
+	const uint64_t ref = nextActorRef();
+	SceneData* scene = gScenes.get(refScene);
+	PxMaterial* material = gMaterials.get(refMat);
+	if (!scene) { unknownRef("createCapsuleCharacter", "scene", refScene); return ref; }
+	if (!material) { unknownRef("createCapsuleCharacter", "material", refMat); return ref; }
+
 	PxCapsuleControllerDesc desc;
 	desc.height = height;
 	desc.radius = radius;
@@ -797,51 +862,57 @@ EXPORT uint64_t createCapsuleCharacter(uint64_t refScene, uint64_t refMat, APIVe
 	desc.position = ToPxVec3d(pos);
 	desc.upDirection = ToPxVec3(up);
 	desc.stepOffset = stepOffset;
-	desc.material = refPxMaterials[refMat];
-	
-	const auto c = refPxControllerManagers[refScene]->createController(desc);
-	c->setUserData(reinterpret_cast<void*>(insertRef));
-	c->getActor()->userData = reinterpret_cast<void*>(insertRef);
-	
-	
-	refPxControllers.insert({insertRef, c});
-	refControllersDir.insert({insertRef, PxVec3(0, 0, 0)});
-	refControllersFlags.insert({ insertRef, PxControllerCollisionFlag::eCOLLISION_SIDES});
+	desc.material = material;
 
-	return insertRef;
+	const auto c = scene->controllers->createController(desc);
+	if (!c)
+	{
+		logError("PhysXSharpNative createCapsuleCharacter: invalid controller description");
+		return ref;
+	}
+	auto data = new ControllerData{ c, PxVec3(0, 0, 0), PxControllerCollisionFlag::eCOLLISION_SIDES };
+	c->setUserData(data);
+	c->getActor()->userData = reinterpret_cast<void*>(ref);
+
+	std::lock_guard<std::mutex> lock(gActorsLock);
+	gControllers.emplace(ref, data);
+	return ref;
 }
 EXPORT void destroyController(uint64_t ref)
 {
-	//lock_step()
-	releaseMap(PxController, ref)
+	ControllerData* data = takeLocked(gControllers, ref);
+	if (!data) return unknownRef("destroyController", "character", ref);
+	data->controller->release();
+	delete data;
 }
 
 // get
 EXPORT APIDoubleVec3 getControllerPosition(uint64_t ref)
 {
-	//lock_step()
-	return ToVec3d(refPxControllers[ref]->getPosition());
+	ControllerData* data = findLocked(gControllers, ref);
+	if (!data) return APIDoubleVec3();
+	return ToVec3d(data->controller->getPosition());
 }
 EXPORT APIDoubleVec3 getControllerFootPosition(uint64_t ref)
 {
-	//lock_step()
-	return ToVec3d(refPxControllers[ref]->getFootPosition());
+	ControllerData* data = findLocked(gControllers, ref);
+	if (!data) return APIDoubleVec3();
+	return ToVec3d(data->controller->getFootPosition());
 }
 
 // set
 EXPORT void setControllerPosition(uint64_t ref, APIDoubleVec3 p)
 {
-	//lock_step()
-	refPxControllers[ref]->setPosition(ToPxVec3d(p));
+	if (ControllerData* data = findLocked(gControllers, ref)) data->controller->setPosition(ToPxVec3d(p));
 }
 
 EXPORT void setControllerFootPosition(uint64_t ref, APIDoubleVec3 p)
 {
-	//lock_step()
-	refPxControllers[ref]->setFootPosition(ToPxVec3d(p));
+	if (ControllerData* data = findLocked(gControllers, ref)) data->controller->setFootPosition(ToPxVec3d(p));
 }
 
 
+// word0 == 1: a "trigger" body; word1: collision group, equal groups never collide (a hull and its own turrets).
 static PxFilterFlags filterShader(
 	PxFilterObjectAttributes attributes0,
 	PxFilterData filterData0,
@@ -854,32 +925,29 @@ static PxFilterFlags filterShader(
     PX_UNUSED(constantBlockSize);
     PX_UNUSED(constantBlock);
 
-    
-    pairFlags = PxPairFlag::eSOLVE_CONTACT
-                | PxPairFlag::eDETECT_DISCRETE_CONTACT
-                | PxPairFlag::eDETECT_CCD_CONTACT
-                | PxPairFlag::eNOTIFY_TOUCH_FOUND
-                | PxPairFlag::eNOTIFY_TOUCH_PERSISTS
-                | PxPairFlag::eNOTIFY_CONTACT_POINTS;
-    
-    if (PxFilterObjectIsKinematic(attributes0) && PxFilterObjectIsKinematic(attributes1))
-    {
-        pairFlags &= ~PxPairFlag::eSOLVE_CONTACT;
-    }
-    
-    if((filterData0.word0 == 1 ) || (filterData1.word0 == 1 ))
-    {
-        pairFlags &= ~PxPairFlag::eSOLVE_CONTACT;
-        //pairFlags |= PxPairFlag::eNOTIFY_TOUCH_FOUND;
-    }
-    
     if(filterData0.word1 == filterData1.word1)
     {
-       pairFlags &= ~PxPairFlag::eSOLVE_CONTACT;
        return PxFilterFlag::eKILL;
     }
-    
-    
+
+    pairFlags = PxPairFlag::eDETECT_DISCRETE_CONTACT
+                | PxPairFlag::eDETECT_CCD_CONTACT
+                | PxPairFlag::eNOTIFY_TOUCH_FOUND
+                | PxPairFlag::eNOTIFY_TOUCH_PERSISTS;
+
+    // A trigger pair is never solved, and its report needs no contact points (ContactReport::onContact).
+    if((filterData0.word0 == 1) || (filterData1.word0 == 1))
+    {
+        return PxFilterFlag::eDEFAULT;
+    }
+
+    pairFlags |= PxPairFlag::eNOTIFY_CONTACT_POINTS;
+
+    if (!(PxFilterObjectIsKinematic(attributes0) && PxFilterObjectIsKinematic(attributes1)))
+    {
+        pairFlags |= PxPairFlag::eSOLVE_CONTACT;
+    }
+
     return PxFilterFlag::eDEFAULT;
 }
 
@@ -887,6 +955,7 @@ PxHeightFieldDesc createHeighfieldDesc(const PxI16* heightmap, const uint64_t nb
                                        const PxReal thickness = -1, const PxReal convexEdgeThreshold = 0,
                                        const bool noBoundaries = false)
 {
+	PX_UNUSED(thickness);
 	const PxU32 hfNumVerts = nbCols * nbRows;
 
 	const auto samples = static_cast<PxHeightFieldSample*>(platformAlignedAlloc(
@@ -923,39 +992,61 @@ EXPORT uint64_t createTerrain(PxI16* heightmap, uint64_t hfSize,
 							  PxReal heightScale, PxReal rowScale, PxReal columnScale,
 							  uint64_t refScene, uint64_t refMat, APIVec3 pos)
 {
+	const uint64_t ref = nextActorRef();
+	SceneData* scene = gScenes.get(refScene);
+	PxMaterial* material = gMaterials.get(refMat);
+	if (!scene) { unknownRef("createTerrain", "scene", refScene); return ref; }
+	if (!material) { unknownRef("createTerrain", "material", refMat); return ref; }
+
 	const auto hfDesc = createHeighfieldDesc(heightmap, hfSize, hfSize, thickness, convexEdgeThreshold, noBoundaries);
 
-	const auto aHeightField = gCooking->createHeightField(hfDesc, gPhysics->getPhysicsInsertionCallback());
+	PxHeightField* aHeightField;
+	{
+		std::lock_guard<std::mutex> lock(gCookingLock);
+		aHeightField = gCooking->createHeightField(hfDesc, gPhysics->getPhysicsInsertionCallback());
+	}
+	platformAlignedFree(const_cast<void*>(hfDesc.samples.data));
+	if (!aHeightField)
+	{
+		logError("PhysXSharpNative createTerrain: cooking failed");
+		return ref;
+	}
 
 	const PxHeightFieldGeometry hfGeom(aHeightField, PxMeshGeometryFlags(), heightScale, rowScale, columnScale);
-	const auto rigid = gPhysics->createRigidStatic(PxTransform(ToVec3(pos), PxQuat(PxIdentity)));
+	const auto rigid = gPhysics->createRigidStatic(PxTransform(ToPxVec3(pos), PxQuat(PxIdentity)));
+	rigid->userData = reinterpret_cast<void*>(ref);
 
-	const auto insertRef = refOverlaps[refScene]++;
-	refTerrains.insert({insertRef, rigid});
-	rigid->userData = reinterpret_cast<void*>(insertRef);
+	PxRigidActorExt::createExclusiveShape(*rigid, hfGeom, *material);
+	scene->scene->addActor(*rigid);
 
-	PxRigidActorExt::createExclusiveShape(*rigid, hfGeom, *refPxMaterials[refMat]);
-	refPxScenes[refScene]->addActor(*rigid);
-
-	return insertRef;
+	std::lock_guard<std::mutex> lock(gActorsLock);
+	gTerrains.emplace(ref, rigid);
+	return ref;
 }
 
 
+static bool terrainGeometry(const char* where, uint64_t ref, PxHeightFieldGeometry& geometry)
+{
+	PxRigidStatic* terrain = findLocked(gTerrains, ref);
+	if (!terrain) { unknownRef(where, "terrain", ref); return false; }
+
+	PxShape* shape;
+	terrain->getShapes(&shape, 1);
+	if (shape->getGeometryType() != PxGeometryType::eHEIGHTFIELD) {
+
+		logError("shape geometry is not heightfield");
+		return false;
+	}
+	geometry = shape->getGeometry().heightField();
+	return true;
+}
 
 EXPORT PxReal sampleTerrainHeight(uint64_t ref, APIVec3 position)
 {
-	PxShape* shape;
-	refTerrains[ref]->getShapes(&shape, 1);
-	if (shape->getGeometryType() != PxGeometryType::eHEIGHTFIELD) {
+	PxHeightFieldGeometry geo;
+	if (!terrainGeometry("sampleTerrainHeight", ref, geo)) return 0;
 
-		debugLogError("shape geometry is not heightfield");
-		return 0;
-	}
-	const auto geo = shape->getGeometry().heightField();
-	
-	const auto height = geo.heightField->getHeight(position.x, position.z);
-
-	return height;
+	return geo.heightField->getHeight(position.x, position.z);
 }
 
 
@@ -963,63 +1054,44 @@ EXPORT PxReal sampleTerrainHeight(uint64_t ref, APIVec3 position)
 
 EXPORT PxU16 sampleTerrainHeightRowCol(uint64_t ref, PxU32 row, PxU32 col)
 {
-	PxShape* shape;
-	refTerrains[ref]->getShapes(&shape, 1);
-	if (shape->getGeometryType() != PxGeometryType::eHEIGHTFIELD) {
+	PxHeightFieldGeometry geo;
+	if (!terrainGeometry("sampleTerrainHeightRowCol", ref, geo)) return 0;
 
-		debugLogError("shape geometry is not heightfield");
-		return 0;
-	}
-	const auto geo = shape->getGeometry().heightField();
-
-	const auto height = geo.heightField->getSample(row, col).height;
-
-	return height;
+	return geo.heightField->getSample(row, col).height;
 }
 
 EXPORT PxReal sampleTerrainHeightNorm(uint64_t ref, APIVec3 normPos)
 {
-	PxShape* shape;
-	refTerrains[ref]->getShapes(&shape, 1);
-	if (shape->getGeometryType() != PxGeometryType::eHEIGHTFIELD) {
+	PxHeightFieldGeometry geo;
+	if (!terrainGeometry("sampleTerrainHeightNorm", ref, geo)) return 0;
 
-		debugLogError("shape geometry is not heightfield");
-		return 0;
-	}
-	const auto geo = shape->getGeometry().heightField();
-
-	const auto height = geo.heightField->getSample(static_cast<PxU32>(normPos.x * geo.heightField->getNbRows()),
-	                                               static_cast<PxU32>(normPos.z * geo.heightField->getNbColumns())).height;
-
-	return height;
+	return geo.heightField->getSample(static_cast<PxU32>(normPos.x * geo.heightField->getNbRows()),
+	                                  static_cast<PxU32>(normPos.z * geo.heightField->getNbColumns())).height;
 }
 
 
 EXPORT void modifyTerrain(uint64_t ref, PxI16* heightmap, uint64_t startCol, uint64_t startRow, uint64_t countCols, uint64_t countRows, PxReal heightScale, bool shrinkBounds)
 {
-	PxShape* shape;
-	refTerrains[ref]->getShapes(&shape, 1);
-	if (shape->getGeometryType() != PxGeometryType::eHEIGHTFIELD) {
+	PX_UNUSED(heightScale);
+	PxHeightFieldGeometry geo;
+	if (!terrainGeometry("modifyTerrain", ref, geo)) return;
 
-		debugLogError("shape geometry is not heightfield");
-		return;
-	}
-	const auto geo = shape->getGeometry().heightField();
-
-	auto subfieldDesc = createHeighfieldDesc(heightmap, heightScale, countCols, countRows);
+	// The sub-field is countCols x countRows (the scale used to land in the column count).
+	auto subfieldDesc = createHeighfieldDesc(heightmap, countCols, countRows);
 
 	// subfieldDesc.thickness = geo.heightField->getThickness();
 	subfieldDesc.format = geo.heightField->getFormat();
 	subfieldDesc.flags = geo.heightField->getFlags();
 
 	geo.heightField->modifySamples(startCol, startRow, subfieldDesc, shrinkBounds);
+	platformAlignedFree(const_cast<void*>(subfieldDesc.samples.data));
 }
 
 /// SCENE
 EXPORT uint64_t createScene(APIVec3 gravity, ContactReportCallbackFunc func, TriggerReportCallbackFunc triggerFunc, bool enableCCD, bool enableEnhancedDetermenism)
 {
-	const auto insertRef = refCountPxScene++;
-	
+	auto data = new SceneData(func, triggerFunc);
+
 	PxSceneDesc sceneDesc(gPhysics->getTolerancesScale());
 	sceneDesc.gravity = ToPxVec3(gravity);
 	if (enableEnhancedDetermenism)
@@ -1029,23 +1101,15 @@ EXPORT uint64_t createScene(APIVec3 gravity, ContactReportCallbackFunc func, Tri
 
 	sceneDesc.cpuDispatcher	= gDispatcher;
 	sceneDesc.filterShader = filterShader;
+	sceneDesc.simulationEventCallback = &data->report;
 
-	auto contactReport = std::make_shared<ContactReport>(func, triggerFunc);
-    sceneDesc.simulationEventCallback = contactReport.get();
+	data->scene = gPhysics->createScene(sceneDesc);
+	data->controllers = PxCreateControllerManager(*data->scene, false);
 
-	auto scene = gPhysics->createScene(sceneDesc);
+	const uint64_t ref = gScenes.add(data);
+	data->scene->userData = reinterpret_cast<void*>(ref);
 
-	scene->userData = reinterpret_cast<void*>(insertRef);
-
-	auto controllerManager = PxCreateControllerManager(*scene, false);
-	refPxControllerManagers.insert({insertRef, controllerManager});;
-	
-	refPxScenes.insert({insertRef, scene});
-	refContactReports.insert({insertRef, contactReport});
-	refOverlaps.insert({ insertRef, 0 });
-	refPxRigidDynamics.insert({ insertRef, map<uint64_t, PxRigidDynamic*>() });
-	
-	PxPvdSceneClient* pvdClient = scene->getScenePvdClient();
+	PxPvdSceneClient* pvdClient = data->scene->getScenePvdClient();
 	if(pvdClient)
 	{
 		pvdClient->setScenePvdFlag(PxPvdSceneFlag::eTRANSMIT_CONSTRAINTS, true);
@@ -1053,91 +1117,66 @@ EXPORT uint64_t createScene(APIVec3 gravity, ContactReportCallbackFunc func, Tri
 		pvdClient->setScenePvdFlag(PxPvdSceneFlag::eTRANSMIT_SCENEQUERIES, true);
 	}
 
-	return insertRef;
+	return ref;
 }
 
 EXPORT void stepPhysics(uint64_t ref, float dt)
 {
-	// lock_step()
+	SceneData* scene = gScenes.get(ref);
+	if (!scene) return unknownRef("stepPhysics", "scene", ref);
 
-    refPxScenes[ref]->simulate(dt);
-	refPxScenes[ref]->fetchResults(true);
-    
-
+	scene->scene->simulate(dt);
+	scene->scene->fetchResults(true);
 }
 
-PxGeometry getGeometryByType(uint64_t refGeo, int geoType)
+EXPORT APIVec4 computePenetration(uint64_t refGeo1, int geoType1, uint64_t refGeo2, int geoType2, APITransform t1, APITransform t2)
 {
-	
-	if (geoType == 1) {
-		return *refSharedPxGeometrys[refGeo].get();
-	}
-	
-	if (geoType == 2) {
-		PxConvexMeshGeometry geo;
-		geo.convexMesh = refPxConvexMeshs[refGeo];
-		
-		return geo;
-	}
-	
-	if (geoType == 3) {
-		PxTriangleMeshGeometry geo;
-		geo.triangleMesh = refPxTriangleMeshs[refGeo];
-		return geo;
-	}
+	// Direction to move geometry 1 out of geometry 2, and the depth; zeros when they do not overlap.
+	// Geometry 1 is a convex mesh (the only kind it took before) or a simple shape; geometry 2 may be a triangle mesh.
+	const APIVec4 none = { 0, 0, 0, 0 };
+	if (geoType1 != 1 && geoType1 != 2) return none;
 
-}
+	PxGeometryHolder geom1, geom2;
+	if (!geometryOf(geoType1, refGeo1, geom1) || !geometryOf(geoType2, refGeo2, geom2)) return none;
 
-EXPORT APIVec4 computePenetration(uint64_t refGeo1, int geoType1, uint16_t refGeo2, int geoType2, APITransform t1, APITransform t2)
-{
-	
-	if (geoType1 != 2) return {0, 0, 0, 0 };
+	const PxTransform tr1 = ToPxTrans(t1);
+	const PxTransform tr2 = ToPxTrans(t2);
+	PxVec3 direction(0.0f);
+	PxF32 depth = 0.0f;
 
-	PxConvexMeshGeometry geom1;
-	geom1.convexMesh = refPxConvexMeshs[refGeo1];
-	PxVec3 direction;
-	PxF32 depth;
+	bool isPenetrating;
+	if (geom2.getType() == PxGeometryType::eTRIANGLEMESH)
+		isPenetrating = PxComputeTriangleMeshPenetration(direction, depth, geom1.any(), tr1, geom2.triangleMesh(), tr2, 4);
+	else
+		isPenetrating = PxGeometryQuery::computePenetration(direction, depth, geom1.any(), tr1, geom2.any(), tr2);
 
-
-	if (geoType2 == 3) // triangle
-	{
-		PxTriangleMeshGeometry geom2;
-		geom2.triangleMesh = refPxTriangleMeshs[refGeo2];
-
-		auto tr1 = ToPxTrans(t1);
-		auto tr2 = ToPxTrans(t2);
-
-		bool isPenetrating = PxComputeTriangleMeshPenetration(direction, depth,
-			geom1, tr1,
-			geom2, tr2, 4);
-
-
-	}
-	else if(geoType2 == 2) // convex
-	{
-		PxConvexMeshGeometry geom2;
-		geom2.convexMesh = refPxConvexMeshs[refGeo2];
-
-		auto tr1 = ToPxTrans(t1);
-		auto tr2 = ToPxTrans(t2);
-		
-		bool isPenetrating = PxGeometryQuery::computePenetration(direction, depth,
-			geom1, ToPxTrans(t1),
-			geom2, ToPxTrans(t2));
-	}
-
-
-
-	return { direction.x , direction.y , direction.z , depth };
+	if (!isPenetrating) return none;
+	return { direction.x, direction.y, direction.z, depth };
 }
 
 EXPORT void cleanupScene(uint64_t ref)
 {
-	releaseMap(PxScene, ref)
+	SceneData* data = gScenes.remove(ref);
+	if (!data) return unknownRef("cleanupScene", "scene", ref);
+
+	// Characters and bodies still in it go with it.
+	{
+		std::lock_guard<std::mutex> lock(gActorsLock);
+		for (auto it = gControllers.begin(); it != gControllers.end();)
+		{
+			if (it->second->controller->getScene() == data->scene) { delete it->second; it = gControllers.erase(it); }
+			else ++it;
+		}
+	}
+	data->controllers->release();
+	data->scene->release();
+	for (auto& body : data->dynamics) body.second->release();
+	delete data;
 }
 EXPORT uint64_t getSceneTimestamp(uint64_t ref)
 {
-	return refPxScenes[ref]->getTimestamp();
+	SceneData* scene = gScenes.get(ref);
+	return scene ? scene->scene->getTimestamp() : 0;
 }
 
 void initLog(DebugLogFunc func, DebugLogErrorFunc func2)
@@ -1148,7 +1187,7 @@ void initLog(DebugLogFunc func, DebugLogErrorFunc func2)
 
 void initPhysics(bool isCreatePvd, int numThreads, float toleranceLength, float toleranceSpeed, ErrorCallbackFunc func)
 {
- 	debugLog("init physics native library v1.9.9.2.4 controller update 3");
+	debugLog("init physics native library " PHYSXSHARP_NATIVE_VERSION);
 	debugLog(std::to_string(PX_PHYSICS_VERSION_MAJOR).c_str());
 	debugLog(std::to_string(PX_PHYSICS_VERSION_MINOR).c_str());
 	debugLog(std::to_string(PX_PHYSICS_VERSION_BUGFIX).c_str());
@@ -1156,7 +1195,7 @@ void initPhysics(bool isCreatePvd, int numThreads, float toleranceLength, float 
 
 	gErrorCallback = std::make_shared<ErrorCallback>(func);
 
-#if PX_PHYSICS_VERSION_MAJOR==3	
+#if PX_PHYSICS_VERSION_MAJOR==3
 	gFoundation = PxCreateFoundation(0x01000000, gAllocator, *gErrorCallback);
 #else
 	gFoundation = PxCreateFoundation(PX_PHYSICS_VERSION, gAllocator, *gErrorCallback);
@@ -1168,10 +1207,10 @@ void initPhysics(bool isCreatePvd, int numThreads, float toleranceLength, float 
 
 #if PX_PHYSICS_VERSION_MAJOR==3
 	gCooking = PxCreateCooking(0x01000000, *gFoundation, PxCookingParams(scale));
-#else 	
+#else
 	gCooking = PxCreateCooking(PX_PHYSICS_VERSION, *gFoundation, PxCookingParams(scale));
 #endif
-	
+
 	if(isCreatePvd)
 	{
 		gPvd = PxCreatePvd(*gFoundation);
@@ -1190,27 +1229,27 @@ void initPhysics(bool isCreatePvd, int numThreads, float toleranceLength, float 
 #else
 	PxRegisterHeightFields(*gPhysics);
 #endif
-	
 
-	gDispatcher = PxDefaultCpuDispatcherCreate(numThreads);
-	
+	// Every scene steps on the thread that calls stepPhysics (the server steps each map on its own thread).
+	// A shared pool of numThreads workers made each simulate() hand its tasks over and fetchResults() wait for them,
+	// behind the tasks of every other map. PHYSXSHARP_WORKER_THREADS=N brings a shared pool of N workers back.
+	PxU32 workers = 0;
+	if (const char* env = getenv("PHYSXSHARP_WORKER_THREADS"))
+		workers = static_cast<PxU32>(atoi(env) > 0 ? atoi(env) : 0);
+	gDispatcher = PxDefaultCpuDispatcherCreate(workers);
+	debugLog(workers == 0
+		? ("scenes step on the calling thread (asked for " + std::to_string(numThreads) + " workers)").c_str()
+		: ("scenes step on a shared pool of " + std::to_string(workers) + " workers").c_str());
 }
 
 EXPORT uint64_t createMaterial(float staticFriction, float dynamicFriction, float restitution)
 {
-	const auto insertRef = refCountPxMaterial++;
-	const auto mat = gPhysics->createMaterial(staticFriction, dynamicFriction, restitution);
-	refPxMaterials.insert({ insertRef, mat });
-	return insertRef;
+	return gMaterials.add(gPhysics->createMaterial(staticFriction, dynamicFriction, restitution));
 }
 
 EXPORT void cleanupMaterial(uint64_t ref)
 {
-	//lock_step()
-
-	refPxMaterials[ref]->release();
-	refPxMaterials[ref] = nullptr;
-	refPxMaterials.erase(ref);
+	if (PxMaterial* material = gMaterials.remove(ref)) material->release();
 }
 
 
@@ -1224,7 +1263,7 @@ EXPORT void cleanupPhysics()
 
 		gPvd->release();
 		gPvd = nullptr;
-		
+
 		PX_RELEASE(transport)
 	}
 	PX_RELEASE(gFoundation);

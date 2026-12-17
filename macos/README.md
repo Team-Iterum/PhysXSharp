@@ -35,6 +35,43 @@ What it does:
 Using it: put `libPhysXSharpNative.dylib` next to `GameServer.dll` (or any app on `Iterum.PhysX`) and run with
 `DOTNET_ROLL_FORWARD=Major` on .NET 10. The full GameServer starts PhysX this way on macOS.
 
-Known wrapper bugs seen while building (not fixed here): `delete shapesBuffer` should be `delete[]`
-(`PhysXSharpNative.cpp:764`), `getGeometryByType` can fall off its end without a return, and
-`computePenetration` takes its second geometry ref as `uint16_t`, truncating a 64-bit handle.
+## Wrapper v1.9.9.3.0
+
+The native API (every export `Iterum.PhysX` 10.199.1.5 binds) is unchanged; what changed behind it:
+
+- **Scenes step on the calling thread.** `initPhysics` used to give every scene one shared pool of
+  `numThreads` workers (the managed side passes `Environment.ProcessorCount`): each map's `simulate()` handed its
+  tasks to the pool and `fetchResults()` slept until they ran, behind the tasks of every other map. Now the
+  dispatcher has no workers and PhysX runs the step inside `stepPhysics`. `PHYSXSHARP_WORKER_THREADS=N` brings a
+  shared pool of N workers back.
+- **Thread-safe registries.** Geometry, meshes, materials, query buffers and scenes were `std::map`s that map
+  threads read while another map thread inserted (a mine's sphere, an AI's query buffers, a station's meshes): the
+  `churn` bench below crashes the old library (SIGSEGV, 3 of 3 runs on 12 threads). They are now lock-free for
+  readers, with a mutex for writers. Bodies live in their scene (`unordered_map`, one lookup per call).
+- **Actor refs** come from one counter for all scenes: statics, terrains and characters are looked up by ref alone
+  and used to collide between scenes.
+- **Fixes**: contact reports read only the points extracted (up to 32; the count passed is that number, not the
+  pair's total); trigger pairs no longer copy contact points nobody reads; `computePenetration` takes its second ref
+  as 64-bit and returns zeros when nothing overlaps (it returned uninitialised stack); `getBounds` no longer reads
+  an inflation the binding never passes; `setRigidDynamicWord` sets every shape, not the first; `new[]`/`delete`
+  mismatch gone; `cleanupScene` releases its characters and bodies; unknown refs log an error instead of
+  dereferencing a null inserted by `operator[]`; `setRigidStaticPosition`/`Rotation` keep the other half of the
+  pose; `setTerrainPosition` moves the terrain (it looked in the statics); heightfield samples are freed.
+- **Convex hulls get a gauss map** (`gaussMapLimit` 32, PhysX's default, instead of 256): faster support mapping
+  for hulls of more than 32 vertices; the same hull, the same contacts.
+
+## Bench
+
+`Bench` builds server-like sectors through the same `Iterum.PhysX` package: kinematic triangle-mesh stations
+(turning, pose pushed as a kinematic target) and asteroids, dynamic convex hulls (gravity off, damping 100, pose
+pushed every other step), CCD missiles, kinematic "trigger" bodies (word0 = 1, a hull circling in each).
+
+```sh
+dotnet build macos/Bench/Bench.csproj -c Release -o build-macos/bench
+cp build-macos/PhysXSharpNative/libPhysXSharpNative.dylib build-macos/bench/
+cd build-macos/bench && SCENARIO=battle STEPS=3000 dotnet Bench.dll
+#  SCENARIO=quiet|sector7|battle|churn  THREADS=N (sectors stepped at once)  CCD=0  TRIGGERS=0
+```
+
+It prints the step time (mean, p50, p99), the pose-push time, contacts and trigger reports per step, and a
+digest of the contact data to compare two builds (equal digests: the same contacts).
