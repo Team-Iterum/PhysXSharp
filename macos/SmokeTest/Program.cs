@@ -1,7 +1,9 @@
-// PhysXSharp smoke test on macOS: the native wrapper built from source (PhysX 3.4, arm64) behind the server's
-// own Iterum.PhysX package. Loads a real station collision mesh (cooked .mesh) and a ship convex hull from the
-// server's ThingData, flies the hull into the station and prints the contact reports the server's BumpSolver gets.
+// PhysXSharp smoke test: the native wrapper built from source (PhysX 3.4) behind the server's own Iterum.PhysX
+// package. Loads a real station collision mesh (cooked .mesh) and a ship convex hull from the server's ThingData,
+// flies the hull into the station and prints the contact reports the server's BumpSolver gets. Without that data
+// (CI, or SYNTHETIC=1) it cooks a box station and box hulls of the same sizes instead.
 using System.Globalization;
+using System.Runtime.InteropServices;
 using Iterum.Physics;
 using Iterum.Physics.PhysXImpl;
 using Iterum.Things;
@@ -12,6 +14,8 @@ var meshDir = args.Length > 0 ? args[0] : Path.Combine(Environment.GetEnvironmen
     "LocalProjects/x-btf-server/X-BTF-Descriptions/ThingData/Mesh");
 string station = args.Length > 1 ? args[1] : "Argon Chip Plant_Mesh";
 string ship = args.Length > 2 ? args[2] : "Argon M3_Mesh";
+bool synthetic = Environment.GetEnvironmentVariable("SYNTHETIC") == "1" || (args.Length == 0 && !Directory.Exists(meshDir));
+if (synthetic) (station, ship) = ("synthetic box station", "synthetic box hull");
 
 PhysicsAlias.GlobalPhysics = new Physics { LogDebug = e => Console.WriteLine($"[PhysX] {e}") };
 PhysicsAlias.GlobalPhysics.Init(isCreatePvd: false, toleranceLength: 0.5f, toleranceSpeed: 5f);
@@ -21,11 +25,13 @@ world.Create();
 var contacts = new List<ContactReport>();
 world.ContactReport += (_, e) => contacts.Add(e);
 
-var stationGeo = Physics.LoadTriangleMeshGeometry(Path.Combine(meshDir, station + ".mesh"));
-var stationModel = Load(Path.Combine(meshDir, station + ".txt"));
+var stationModel = synthetic ? Synthetic.Station() : Load(Path.Combine(meshDir, station + ".txt"));
+string stationMesh = synthetic ? Synthetic.Cook(stationModel) : Path.Combine(meshDir, station + ".mesh");
+var stationGeo = Physics.LoadTriangleMeshGeometry(stationMesh);
+if (synthetic) File.Delete(stationMesh);
 var stationBody = world.CreateStatic(stationGeo, Vector3.zero, Quaternion.identity, PhysicsObjectFlags.None);
 stationBody.Thing = new Body("station");
-var shipModel = Load(Path.Combine(meshDir, ship + ".txt"));
+var shipModel = synthetic ? Synthetic.Hull(new Vector3(0.6f, 0.1f, 0.5f)) : Load(Path.Combine(meshDir, ship + ".txt"));
 var shipGeo = PhysicsAlias.GlobalPhysics.CreateConvexMeshGeometry(shipModel);
 Console.WriteLine($"station '{station}': {stationModel.Points.Length} points, bounds {Bounds(stationModel.Points)}");
 Console.WriteLine($"ship '{ship}': {shipModel.Points.Length} points, bounds {Bounds(shipModel.Points)}");
@@ -59,7 +65,7 @@ for (int step = 0; step < 12; step++)
 // Ship into ship: a still dynamic hull (an idle NPC) and a manual hull teleported through it along +X.
 if (Environment.GetEnvironmentVariable("SHIPSHIP") is { Length: > 0 } other)
 {
-    var otherModel = Load(Path.Combine(meshDir, other + ".txt"));
+    var otherModel = synthetic ? Synthetic.Hull(new Vector3(2.3f, 0.45f, 1.8f)) : Load(Path.Combine(meshDir, other + ".txt"));
     var otherGeo = PhysicsAlias.GlobalPhysics.CreateConvexMeshGeometry(otherModel);
     var ob = Bounds(otherModel.Points);
     Console.WriteLine($"other '{other}': {otherModel.Points.Length} points, bounds {ob}");
@@ -86,7 +92,9 @@ if (Environment.GetEnvironmentVariable("SHIPSHIP") is { Length: > 0 } other)
 }
 // The rest of the API the server leans on: penetration query, world bounds, collision word, scene teardown.
 {
-    var inside = new APITrans(new Vector3(hullX + 0.6f, 0, 0), Quaternion.identity); // step 4 above: in contact
+    // The hull just past the wall the ray found (from either side: the real station's ray ends on an inner wall).
+    float shipHalf = (Bounds(shipModel.Points).max.x - Bounds(shipModel.Points).min.x) / 2f;
+    var inside = new APITrans(new Vector3(hullX + shipHalf - 0.05f, 0, 0), Quaternion.identity);
     var origin = new APITrans(Vector3.zero, Quaternion.identity);
     var pen = world.ComputePenetration(shipGeo, stationGeo, inside, origin);
     var none = world.ComputePenetration(shipGeo, stationGeo, new APITrans(new Vector3(far, 0, 0), Quaternion.identity), origin);
@@ -95,7 +103,7 @@ if (Environment.GetEnvironmentVariable("SHIPSHIP") is { Length: > 0 } other)
     var dyn = (DynamicObject)body;
     dyn.Transform = inside;
     var b = dyn.GetWorldBounds();
-    Console.WriteLine($"bounds at x={hullX + 0.6f:F3}: ({b.minimum.x:F3}..{b.maximum.x:F3}, {b.minimum.y:F3}..{b.maximum.y:F3})");
+    Console.WriteLine($"bounds at x={inside.p.x:F3}: ({b.minimum.x:F3}..{b.maximum.x:F3}, {b.minimum.y:F3}..{b.maximum.y:F3})");
     dyn.Word = 0; // the station's group: the pair is killed
     contacts.Clear();
     world.Step(0.02f);
@@ -137,3 +145,58 @@ static (Vector3 min, Vector3 max) Bounds(Vector3[] p) =>
 
 class Body(string name) : IThing { public IThingType ThingType => null; public override string ToString() => name; }
 class Model : IModelData { public int[] Triangles { get; set; } public Vector3[] Points { get; set; } }
+
+static class Synthetic
+{
+    // A closed box 35 x 35 x 30 units like a small station, each face an 8 x 8 grid of quads wound outwards.
+    public static IModelData Station()
+    {
+        var half = new Vector3(17.5f, 17.5f, 15f);
+        const int n = 8;
+        var pts = new List<Vector3>(); var tris = new List<int>();
+        for (int a = 0; a < 3; a++)
+        for (int sign = -1; sign <= 1; sign += 2)
+        {
+            int u = (a + 1) % 3, v = (a + 2) % 3, start = pts.Count;
+            for (int i = 0; i <= n; i++)
+            for (int j = 0; j <= n; j++)
+            {
+                var p = Vector3.zero;
+                p[a] = sign * half[a];
+                p[u] = (2f * i / n - 1) * half[u];
+                p[v] = (2f * j / n - 1) * half[v];
+                pts.Add(p);
+            }
+            for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+            {
+                int p00 = start + i * (n + 1) + j, p10 = p00 + n + 1, p01 = p00 + 1, p11 = p10 + 1;
+                // (p10 - p00) x (p11 - p00) points along +a: keep that order on the + face, flip it on the - face.
+                if (sign > 0) tris.AddRange(new[] { p00, p10, p11, p00, p11, p01 });
+                else tris.AddRange(new[] { p00, p11, p10, p00, p01, p11 });
+            }
+        }
+        return new Model { Points = pts.ToArray(), Triangles = tris.ToArray() };
+    }
+
+    // A box hull with a nose, half extents h.
+    public static IModelData Hull(Vector3 h)
+    {
+        var pts = new List<Vector3>();
+        for (int i = 0; i < 8; i++) pts.Add(new Vector3((i & 1) == 0 ? -h.x : h.x, (i & 2) == 0 ? -h.y : h.y, (i & 4) == 0 ? -h.z : h.z));
+        pts.Add(new Vector3(0, 0, h.z * 1.6f));
+        return new Model { Points = pts.ToArray(), Triangles = Array.Empty<int>() };
+    }
+
+    // Cooks it the way the server's meshes are cooked (BVH33, PhysXSharpNative createTriangleMesh) to a temp file.
+    public static string Cook(IModelData m)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"physxsharp-smoke-{Environment.ProcessId}.mesh");
+        var v = m.Points.SelectMany(p => new[] { p.x, p.y, p.z }).ToArray();
+        createTriangleMesh(path, v, m.Points.Length, m.Triangles.Select(i => (uint)i).ToArray(), m.Triangles.Length / 3);
+        return path;
+    }
+
+    [DllImport("PhysXSharpNative")]
+    static extern void createTriangleMesh(string name, float[] vertices, int pointsCount, uint[] indices, int triCount);
+}

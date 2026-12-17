@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Loads libPhysXSharpNative.dylib (build-macos.sh) through the same Iterum.PhysX package the game server uses. -->
+  <!-- Loads libPhysXSharpNative (build-macos.sh, or the Linux workflow) through the same Iterum.PhysX package the game server uses. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
@@ -12,6 +12,8 @@
     <PackageReference Include="Iterum.PhysX" Version="10.199.1.5" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="../../build-macos/PhysXSharpNative/libPhysXSharpNative.dylib" Link="libPhysXSharpNative.dylib" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../build-macos/PhysXSharpNative/libPhysXSharpNative.dylib" Link="libPhysXSharpNative.dylib" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../build-macos/PhysXSharpNative/libPhysXSharpNative.dylib')" />
+    <!-- Linux (.github/workflows/linux-wrapper.yml): the wrapper and the prebuilt PhysX 3.4 libraries it links. -->
+    <None Include="../../build-linux/libPhysXSharpNative.so;../../Prebuilt/physx3.4_linux64/release/bin/*.so" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../build-linux/libPhysXSharpNative.so')" />
   </ItemGroup>
 </Project>

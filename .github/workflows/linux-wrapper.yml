@@ -1,0 +1,79 @@
+# libPhysXSharpNative.so for Linux x64 servers, against PhysX 3.4.3 (the prebuilt libraries in
+# Prebuilt/physx3.4_linux64), built on Ubuntu 18.04 so it needs no newer glibc than those libraries (2.27).
+# Smoke-tested through the Iterum.PhysX package on .NET; the result is a workflow artifact, not a release.
+name: Linux wrapper (PhysX 3.4)
+
+on:
+  push:
+    branches: [ macos-arm64 ]
+  workflow_dispatch:
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: PhysX 3.4.3 headers
+        run: |
+          # The commit the prebuilt libraries come from; headers only.
+          git init -q .deps/PhysX-3.4
+          cd .deps/PhysX-3.4
+          git remote add origin https://github.com/NVIDIAGameWorks/PhysX.git
+          git sparse-checkout set --no-cone '/PxShared/include/' '/PhysX_3.4/Include/'
+          git fetch -q --depth 1 --filter=blob:none origin acbd071531ca4f3e2a82525b92f60824178c39fa
+          git checkout -q FETCH_HEAD
+
+      - name: Build on Ubuntu 18.04 (glibc 2.27)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src ubuntu:18.04 bash -euc '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq g++ make cmake binutils > /dev/null
+            mkdir -p build-linux
+            { g++ --version | head -1; ldd --version | head -1; cmake --version | head -1; } | tee build-linux/toolchain.txt
+            cd build-linux
+            cmake ../PhysXSharpNative/PhysXSharpNative -DCMAKE_BUILD_TYPE=Release -DPHYSX_SDK=/src/.deps/PhysX-3.4
+            make -j"$(nproc)"
+            cd ..
+            chown -R '"$(id -u):$(id -g)"' build-linux'
+          ls -l build-linux/libPhysXSharpNative.so
+
+      - name: Library checks
+        run: |
+          cd build-linux
+          {
+            echo "commit $GITHUB_SHA, built on ubuntu:18.04 with:"
+            cat toolchain.txt
+            sha256sum libPhysXSharpNative.so
+            echo "needs: $(objdump -T libPhysXSharpNative.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)" \
+                 "$(objdump -T libPhysXSharpNative.so | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -1)" \
+                 "$(objdump -T libPhysXSharpNative.so | grep -o 'CXXABI_[0-9.]*' | sort -uV | tail -1)"
+            echo "NEEDED:"; objdump -p libPhysXSharpNative.so | grep NEEDED
+            echo "exports: $(nm -D --defined-only libPhysXSharpNative.so | awk '$2 == "T"' | wc -l) functions"
+            strings libPhysXSharpNative.so | grep 'init physics native library'
+          } | tee BUILDINFO.txt
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Smoke test (Iterum.PhysX 10.199.1.5 on the built library)
+        run: |
+          dotnet build macos/SmokeTest/SmokeTest.csproj -c Release -o smoke -v q --nologo
+          cd smoke
+          LD_LIBRARY_PATH=. SYNTHETIC=1 SHIPSHIP=hull DAMPING=100 SETTLE=200 dotnet SmokeTest.dll | tee ../build-linux/smoke.txt
+          grep -qx OK ../build-linux/smoke.txt
+
+      - name: Package
+        run: |
+          mkdir dist
+          cp build-linux/libPhysXSharpNative.so build-linux/BUILDINFO.txt build-linux/smoke.txt dist/
+          cp Prebuilt/physx3.4_linux64/release/bin/*.so dist/
+          (cd dist && sha256sum *.so > SHA256SUMS)
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libPhysXSharpNative-linux-x64
+          path: dist/
+          if-no-files-found: error
