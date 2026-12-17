@@ -417,3 +417,10 @@ PhysXSharpNative/build4
 PhysXSharpNative/build6
 PhysXSharpNative/build5
 MeshUtility/build2
+
+# macOS build (build-macos.sh)
+.deps/
+build-macos/
+macos/SmokeTest/bin/
+macos/SmokeTest/obj/
+macos/SmokeTest/out/

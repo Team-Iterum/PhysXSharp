@@ -28,18 +28,29 @@ set(THREADS_PREFER_PTHREAD_FLAG ON)
 
 find_package(Threads REQUIRED)
 
-set(PHYSX_SDK "../../PhysX")
+if (NOT PHYSX_SDK)
+	set(PHYSX_SDK "../../PhysX")
+endif ()
 
-# --- physx 3.4
-# include_directories("${PHYSX_SDK}/PxShared/include")
-# include_directories("${PHYSX_SDK}/PhysX_3.4/Include")
-
-# --- physx 4.1
-include_directories("${PHYSX_SDK}/pxshared/include")
-include_directories("${PHYSX_SDK}/physx/include")
+if (EXISTS "${PHYSX_SDK}/PhysX_3.4/Include")
+	# --- physx 3.4 (the version the Linux server runs)
+	message(STATUS ">>> PhysX 3.4 headers: ${PHYSX_SDK}")
+	include_directories("${PHYSX_SDK}/PxShared/include")
+	include_directories("${PHYSX_SDK}/PhysX_3.4/Include")
+else ()
+	# --- physx 4.1
+	include_directories("${PHYSX_SDK}/pxshared/include")
+	include_directories("${PHYSX_SDK}/physx/include")
+endif ()
 
 if (MACOS)
-    link_directories("../../Prebuilt/physx3.4_osx64/libChecked/")
+	# PHYSX_MACOS_LIBS: static PhysX 3.4 libraries built from source (build-macos.sh, arm64);
+	# without it the old x86_64 prebuilt set.
+	if (PHYSX_MACOS_LIBS)
+		link_directories(${PHYSX_MACOS_LIBS})
+	else ()
+		link_directories("../../Prebuilt/physx3.4_osx64/libChecked/Release")
+	endif ()
 endif (MACOS)
 
 if (WIN)

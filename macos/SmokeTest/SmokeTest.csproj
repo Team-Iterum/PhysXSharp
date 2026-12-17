@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Loads libPhysXSharpNative.dylib (build-macos.sh) through the same Iterum.PhysX package the game server uses. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RollForward>Major</RollForward>
+    <NoWarn>NU1701;NU1603</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Iterum.PhysX" Version="10.199.1.5" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="../../build-macos/PhysXSharpNative/libPhysXSharpNative.dylib" Link="libPhysXSharpNative.dylib" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
