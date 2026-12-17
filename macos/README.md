@@ -35,6 +35,22 @@ What it does:
 Using it: put `libPhysXSharpNative.dylib` next to `GameServer.dll` (or any app on `Iterum.PhysX`) and run with
 `DOTNET_ROLL_FORWARD=Major` on .NET 10. The full GameServer starts PhysX this way on macOS.
 
+## Mesh cooker (`MeshUtility`)
+
+The server's `Tools/Mesh/Mesh.exe` (a `.txt` collision export → a cooked PhysX triangle mesh `.mesh`) builds natively
+against the dylib; StarWind's `Tools/cook-collision.sh` runs it when `MESH_TOOL` points at it:
+
+```sh
+mkdir -p build-macos/meshutil
+clang++ -std=c++17 -O2 -arch arm64 -I.deps/PhysX-3.4/PxShared/include -I.deps/PhysX-3.4/PhysX_3.4/Include \
+  -IPhysXSharpNative/PhysXSharpNative MeshUtility/main.cpp -Lbuild-macos/PhysXSharpNative -lPhysXSharpNative \
+  -Wl,-rpath,@executable_path -o build-macos/meshutil/Mesh
+cp build-macos/PhysXSharpNative/libPhysXSharpNative.dylib build-macos/meshutil/
+```
+
+Checked 2026-12-17: `Container 1_Mesh` (a cube) cooks byte for byte as on Windows; `Paranid M6_Mesh` (1412
+triangles) gives a file of the same size with small differences inside the BV33 tree (x86 against ARM float maths).
+
 ## Wrapper v1.9.9.3.0
 
 The native API (every export `Iterum.PhysX` 10.199.1.5 binds) is unchanged; what changed behind it:
