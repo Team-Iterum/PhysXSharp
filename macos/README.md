@@ -39,15 +39,11 @@ Using it: put `libPhysXSharpNative.dylib` next to `GameServer.dll` (or any app o
 
 The native API (every export `Iterum.PhysX` 10.199.1.5 binds) is unchanged; what changed behind it:
 
-- **Scenes step on the calling thread.** `initPhysics` used to give every scene one shared pool of
-  `numThreads` workers (the managed side passes `Environment.ProcessorCount`): each map's `simulate()` handed its
-  tasks to the pool and `fetchResults()` slept until they ran, behind the tasks of every other map. Now the
-  dispatcher has no workers and PhysX runs the step inside `stepPhysics`. `PHYSXSHARP_WORKER_THREADS=N` brings a
-  shared pool of N workers back.
 - **Thread-safe registries.** Geometry, meshes, materials, query buffers and scenes were `std::map`s that map
-  threads read while another map thread inserted (a mine's sphere, an AI's query buffers, a station's meshes): the
-  `churn` bench below crashes the old library (SIGSEGV, 3 of 3 runs on 12 threads). They are now lock-free for
-  readers, with a mutex for writers. Bodies live in their scene (`unordered_map`, one lookup per call).
+  threads read while another thread inserted (the game server keeps all creation at boot for that reason, see its
+  `PHYSX_THREADING.md`; a sector made on the live server was the hole left): the `churn` bench below crashes the old
+  library (SIGSEGV, 3 of 3 runs on 12 threads). They are now lock-free for readers, with a mutex for writers.
+  Bodies live in their scene (`unordered_map`, one lookup per call).
 - **Actor refs** come from one counter for all scenes: statics, terrains and characters are looked up by ref alone
   and used to collide between scenes.
 - **Fixes**: contact reports read only the points extracted (up to 32; the count passed is that number, not the
@@ -56,9 +52,13 @@ The native API (every export `Iterum.PhysX` 10.199.1.5 binds) is unchanged; what
   an inflation the binding never passes; `setRigidDynamicWord` sets every shape, not the first; `new[]`/`delete`
   mismatch gone; `cleanupScene` releases its characters and bodies; unknown refs log an error instead of
   dereferencing a null inserted by `operator[]`; `setRigidStaticPosition`/`Rotation` keep the other half of the
-  pose; `setTerrainPosition` moves the terrain (it looked in the statics); heightfield samples are freed.
+  pose; `setTerrainPosition` moves the terrain (it looked in the statics); heightfield samples are freed; a new
+  collision word re-filters the body's pairs at once (a pair the old word killed stayed dead until the two parted).
 - **Convex hulls get a gauss map** (`gaussMapLimit` 32, PhysX's default, instead of 256): faster support mapping
   for hulls of more than 32 vertices; the same hull, the same contacts.
+- `initPhysics(…, numThreads, …)` is as before: 0 (the server's `--physics-threads` default) steps each scene on the
+  thread that calls `stepPhysics`, N > 0 is one pool shared by all scenes. `Physics.Init` in the package asks for
+  one worker per core, which costs a quiet sector ~100 µs a step against ~1 µs inline (bench below).
 
 ## Bench
 
@@ -71,7 +71,21 @@ dotnet build macos/Bench/Bench.csproj -c Release -o build-macos/bench
 cp build-macos/PhysXSharpNative/libPhysXSharpNative.dylib build-macos/bench/
 cd build-macos/bench && SCENARIO=battle STEPS=3000 dotnet Bench.dll
 #  SCENARIO=quiet|sector7|battle|churn  THREADS=N (sectors stepped at once)  CCD=0  TRIGGERS=0
+#  PHYSX_WORKERS=0 (initPhysics numThreads; it starts PhysX as the server does)
 ```
 
 It prints the step time (mean, p50, p99), the pose-push time, contacts and trigger reports per step, and a
 digest of the contact data to compare two builds (equal digests: the same contacts).
+
+Old (v1.9.9.2.4) against this wrapper, 0 workers as on the server, M-series Mac, step mean in µs:
+
+| scenario | old | new |
+|---|---|---|
+| quiet, 1 sector | 1.0 | 1.0 |
+| sector7, 1 sector | 6.4 | 5.8 |
+| battle, 1 sector | 42.6 | 38.6 |
+| sector7, 32 sectors at once | 15.5 | 11.8 |
+| battle, 16 sectors at once | 83.0 | 78.9 |
+
+Contact digests and trigger counts are equal. The battle step is mostly convex-against-mesh narrowphase (~53 %),
+then CCD (~8 %), the solver (~8 %) and the broadphase; occupied trigger bodies cost ~2.3 µs each a step.

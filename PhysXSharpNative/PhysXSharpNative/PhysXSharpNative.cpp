@@ -11,7 +11,7 @@
 using namespace std;
 using namespace physx;
 
-#define PHYSXSHARP_NATIVE_VERSION "v1.9.9.3.0 thread-safe registries, inline scene stepping"
+#define PHYSXSHARP_NATIVE_VERSION "v1.9.9.3.0 thread-safe registries"
 
 static void logError(const string& message)
 {
@@ -1230,15 +1230,12 @@ void initPhysics(bool isCreatePvd, int numThreads, float toleranceLength, float 
 	PxRegisterHeightFields(*gPhysics);
 #endif
 
-	// Every scene steps on the thread that calls stepPhysics (the server steps each map on its own thread).
-	// A shared pool of numThreads workers made each simulate() hand its tasks over and fetchResults() wait for them,
-	// behind the tasks of every other map. PHYSXSHARP_WORKER_THREADS=N brings a shared pool of N workers back.
-	PxU32 workers = 0;
-	if (const char* env = getenv("PHYSXSHARP_WORKER_THREADS"))
-		workers = static_cast<PxU32>(atoi(env) > 0 ? atoi(env) : 0);
+	// numThreads 0 (the game server's default, --physics-threads) steps every scene on the thread that calls
+	// stepPhysics; N > 0 is one pool of N workers shared by every scene (Iterum.PhysX Physics.Init asks for one per core).
+	const PxU32 workers = numThreads > 0 ? static_cast<PxU32>(numThreads) : 0;
 	gDispatcher = PxDefaultCpuDispatcherCreate(workers);
 	debugLog(workers == 0
-		? ("scenes step on the calling thread (asked for " + std::to_string(numThreads) + " workers)").c_str()
+		? "scenes step on the calling thread"
 		: ("scenes step on a shared pool of " + std::to_string(workers) + " workers").c_str());
 }
 

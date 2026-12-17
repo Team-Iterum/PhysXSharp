@@ -61,6 +61,8 @@ jobs:
         run: |
           dotnet build macos/SmokeTest/SmokeTest.csproj -c Release -o smoke -v q --nologo
           cd smoke
+          # AdvancedDLSupport (Iterum.PhysX) loads "dl" by name; glibc 2.34+ runners have only libdl.so.2.
+          [ -e /usr/lib/x86_64-linux-gnu/libdl.so ] || ln -s /lib/x86_64-linux-gnu/libdl.so.2 libdl.so
           LD_LIBRARY_PATH=. SYNTHETIC=1 SHIPSHIP=hull DAMPING=100 SETTLE=200 dotnet SmokeTest.dll | tee ../build-linux/smoke.txt
           grep -qx OK ../build-linux/smoke.txt
 

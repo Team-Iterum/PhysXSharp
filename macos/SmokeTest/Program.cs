@@ -91,6 +91,9 @@ if (Environment.GetEnvironmentVariable("SHIPSHIP") is { Length: > 0 } other)
     }
 }
 // The rest of the API the server leans on: penetration query, world bounds, collision word, scene teardown.
+// It needs the wall the ray found (a station with an opening on that axis, such as a shipyard, has none).
+if (hits == 0) Console.WriteLine("no wall on the ray: API checks skipped");
+else
 {
     // The hull just past the wall the ray found (from either side: the real station's ray ends on an inner wall).
     float shipHalf = (Bounds(shipModel.Points).max.x - Bounds(shipModel.Points).min.x) / 2f;

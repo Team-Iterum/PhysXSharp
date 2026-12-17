@@ -5,6 +5,7 @@
 // a triangle-mesh dock trigger), a CCD scene. Contacts are collected in the callback, like MapInstance.Contacts.
 //
 //   dotnet Bench.dll [meshDir]   env: SCENARIO=quiet|sector7|battle|churn  STEPS=3000  WARMUP=300  THREADS=1  SEED=1
+//                                PHYSX_WORKERS=0 (initPhysics numThreads, as the server's --physics-threads)
 //
 // THREADS > 1 steps that many independent sectors on their own threads at once, like the server's map threads.
 // churn: sector7, and each step also makes what the server makes at run time on a map thread (a sphere geometry like
@@ -24,8 +25,20 @@ string scenario = Env("SCENARIO", "sector7");
 int steps = int.Parse(Env("STEPS", "3000")), warmup = int.Parse(Env("WARMUP", "300"));
 int threads = int.Parse(Env("THREADS", "1")), seed = int.Parse(Env("SEED", "1"));
 
-PhysicsAlias.GlobalPhysics = new Physics { LogDebug = e => Console.WriteLine($"[PhysX] {e}") };
-PhysicsAlias.GlobalPhysics.Init(isCreatePvd: false, toleranceLength: 0.5f, toleranceSpeed: 5f);
+var physics = new Physics { LogDebug = e => Console.WriteLine($"[PhysX] {e}") };
+PhysicsAlias.GlobalPhysics = physics;
+// As the game server's GameServerApp.InitPhysics: Physics.Init has no thread count (it asks for one worker per core),
+// so the API comes up the same way with PHYSX_WORKERS (default 0, the server's --physics-threads default).
+{
+    var api = new AdvancedDLSupport.NativeLibraryBuilder(AdvancedDLSupport.ImplementationOptions.UseIndirectCalls |
+                                                         AdvancedDLSupport.ImplementationOptions.EnableOptimizations)
+        .ActivateInterface<IPhysicsAPI>("PhysXSharpNative");
+    api.initLog(physics.LogDebug, physics.LogError);
+    api.initPhysics(false, int.Parse(Env("PHYSX_WORKERS", "0")), 0.5f, 5f, physics.LogCritical);
+    var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+    typeof(Physics).GetProperty(nameof(physics.API), flags)!.SetValue(physics, api);
+    typeof(Physics).GetField("isCreated", flags)!.SetValue(physics, true);
+}
 
 var assets = new Assets(meshDir);
 var cfg = scenario switch
